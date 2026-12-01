@@ -1,0 +1,10 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+# Research notes and recon tooling stay local.
+recon/
+docs/
+scripts/cdp.js
+scripts/cdp_interact.js
+scripts/observe-web.js

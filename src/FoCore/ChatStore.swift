@@ -1,0 +1,371 @@
+import Foundation
+import Observation
+
+@MainActor
+@Observable
+public final class ChatStore {
+    public enum RunPhase: Equatable, Sendable {
+        case idle, sending, waiting, responding, stopping, failed(String)
+        public var isRunning: Bool {
+            switch self {
+            case .sending, .waiting, .responding, .stopping: true
+            case .idle, .failed: false
+            }
+        }
+    }
+
+    public struct Room: Equatable {
+        public var messages: [ChatMessage] = []
+        public var older: String?
+        public var loaded = false
+        public var loading = false
+        public var error: String?
+        public var phase: RunPhase = .idle
+        /// Fo's latest progress line for the current run, shown until text arrives.
+        public var activity: String?
+        public var sendRevision = 0
+        public var prependRevision = 0
+
+        public init(loaded: Bool = false) { self.loaded = loaded }
+    }
+
+    public private(set) var conversations: [Conversation] = []
+    public private(set) var selectedID: String?
+    public private(set) var rooms: [String: Room] = [:]
+    public private(set) var listing = false
+    public private(set) var nextPage: String?
+    public private(set) var listError: String?
+    public private(set) var actionError: String?
+    public private(set) var workspaceError: String?
+    public private(set) var account: AccountSummary?
+    public var searchPresented = false
+    /// Called once a reply to a message sent from this Mac has finished, with the chat ID and the reply text.
+    public var onReplyFinished: (@MainActor (String, String) -> Void)?
+
+    private let service: any ChatService
+    private var drafts: [String: Draft] = [:]
+    private var pending: [String: Task<Void, Never>] = [:]
+    private var flushers: [String: Task<Void, Never>] = [:]
+    private var chunks: [String: String] = [:]
+    private var creating = false
+    private var workspaceDraft = "draft"
+
+    public init(service: any ChatService) { self.service = service }
+
+    public var room: Room { selectedID.flatMap { rooms[$0] } ?? Room() }
+    public var draftDestination: String { selectedID ?? workspaceDraft }
+    public var draft: Draft {
+        get { drafts[draftDestination, default: .empty] }
+        set { drafts[draftDestination] = newValue }
+    }
+    public var selectedChat: Conversation? { conversations.first { $0.id == selectedID } }
+    public var canSend: Bool { draft.canSend && !room.phase.isRunning && !creating && !room.loading && (selectedID == nil || room.loaded) }
+    public var creatingChat: Bool { creating }
+    public var hasActiveRun: Bool { creating || rooms.values.contains { $0.phase.isRunning } }
+    public var allowsAttachments: Bool { service.allowsAttachments }
+
+    public func loadChats(more: Bool = false) async {
+        if listing || (more && nextPage == nil) { return }
+        listing = true
+        listError = nil
+        defer { listing = false }
+        do {
+            let page = try await service.conversations(after: more ? nextPage : nil)
+            if more {
+                conversations = unique(conversations + page.chats, by: \.id)
+            } else {
+                // Archived chats come from a separate list. Keep the last known set if that call fails.
+                let archived = (try? await service.archivedConversations()) ?? conversations.filter(\.archived)
+                conversations = unique(page.chats + archived, by: \.id)
+            }
+            nextPage = page.next
+            if !more, account == nil { account = try? await service.account() }
+        } catch {
+            listError = (error as? ChatFailure) == .signInRequired ? ChatFailure.signInRequired.errorDescription : "Couldn’t load chat history."
+        }
+    }
+
+    /// Picks up server-side titles and order without dropping pages that are already loaded.
+    public func refreshList() async {
+        guard !listing, let page = try? await service.conversations(after: nil) else { return }
+        let fresh = Set(page.chats.map(\.id))
+        conversations = page.chats + conversations.filter { !fresh.contains($0.id) }
+    }
+
+    public func newChat() { selectedID = nil; workspaceError = nil }
+
+    /// Starts a new chat with `text`, as Fo web does for suggestion cards and "Try it".
+    public func startChat(_ text: String, suggestionID: String? = nil) {
+        newChat()
+        drafts[workspaceDraft] = Draft(text: text, files: drafts[workspaceDraft]?.files ?? [], suggestionID: suggestionID)
+        send()
+    }
+
+    public func select(_ id: String) {
+        selectedID = id
+        Task { await loadRoom(id) }
+    }
+
+    public func loadRoom(_ id: String, refresh: Bool = false) async {
+        guard rooms[id]?.loading != true, rooms[id]?.phase.isRunning != true,
+              refresh || rooms[id]?.loaded != true else { return }
+        rooms[id, default: Room()].loading = true
+        rooms[id, default: Room()].error = nil
+        defer { rooms[id, default: Room()].loading = false }
+        do {
+            let page = try await service.messages(in: id, before: nil)
+            // Never overwrite a pending optimistic send with an earlier server snapshot.
+            guard rooms[id]?.phase.isRunning != true else { return }
+            rooms[id, default: Room()].messages = unique(page.messages, by: \.id)
+            rooms[id, default: Room()].older = page.older
+            rooms[id, default: Room()].loaded = true
+            rooms[id, default: Room()].phase = .idle
+        } catch {
+            rooms[id, default: Room()].error = "Couldn’t load this conversation."
+        }
+    }
+
+    public func loadOlder() async {
+        guard let id = selectedID, let cursor = rooms[id]?.older, rooms[id]?.loading != true else { return }
+        rooms[id, default: Room()].loading = true
+        rooms[id, default: Room()].error = nil
+        defer { rooms[id, default: Room()].loading = false }
+        do {
+            let page = try await service.messages(in: id, before: cursor)
+            let existing = rooms[id, default: Room()].messages
+            let known = Set(existing.map(\.id))
+            let incoming = unique(page.messages.filter { !known.contains($0.id) }, by: \.id)
+            rooms[id, default: Room()].messages = incoming + existing
+            rooms[id, default: Room()].older = page.older == cursor ? nil : page.older
+            if !incoming.isEmpty { rooms[id, default: Room()].prependRevision += 1 }
+        } catch {
+            rooms[id, default: Room()].error = "Couldn’t load earlier messages."
+        }
+    }
+
+    public func attach(_ files: [URL], to destination: String? = nil) {
+        guard allowsAttachments else { return }
+        let key = destination ?? draftDestination
+        guard key == workspaceDraft || conversations.contains(where: { $0.id == key }) else { return }
+        var value = drafts[key, default: .empty]
+        value.files = unique(value.files + files.filter(\.isFileURL), by: \.self)
+        drafts[key] = value
+    }
+
+    public func removeAttachment(_ url: URL) {
+        var value = draft
+        value.files.removeAll { $0 == url }
+        draft = value
+    }
+
+    public func send() {
+        guard canSend else { return }
+        let submitted = draft
+        if let id = selectedID {
+            draft = .empty
+            start(submitted, in: id)
+        } else {
+            workspaceError = nil
+            creating = true
+            Task {
+                defer { creating = false }
+                do {
+                    let chat = try await service.createConversation()
+                    let currentDraft = drafts[workspaceDraft, default: .empty]
+                    if currentDraft == submitted { drafts[workspaceDraft] = .empty }
+                    conversations.insert(chat, at: 0)
+                    rooms[chat.id] = Room(loaded: true)
+                    if selectedID == nil { selectedID = chat.id }
+                    start(submitted, in: chat.id)
+                } catch {
+                    workspaceError = "Couldn’t start the chat. Your draft is still here."
+                }
+            }
+        }
+    }
+
+    public func stop() async {
+        guard let id = selectedID, let phase = rooms[id]?.phase,
+              phase == .waiting || phase == .responding else { return }
+        rooms[id, default: Room()].phase = .stopping
+        do {
+            try await service.stop(in: id)
+            pending[id]?.cancel()
+            pending[id] = nil
+            flush(id: id)
+            rooms[id, default: Room()].phase = .idle
+        } catch {
+            if rooms[id]?.phase == .stopping {
+                rooms[id, default: Room()].phase = pending[id] == nil ? .idle : phase
+                actionError = "Couldn’t stop Fo. Check whether the reply is still running."
+            }
+        }
+    }
+
+    public func edit(_ edit: ConversationEdit, id: String) async {
+        actionError = nil
+        do {
+            try await service.edit(edit, in: id)
+            guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+            switch edit {
+            case .rename(let title): conversations[index].title = title; conversations[index].untitled = false
+            case .pin(let value): conversations[index].pinned = value
+            case .archive(let value): conversations[index].archived = value
+            case .delete:
+                pending[id]?.cancel()
+                pending[id] = nil
+                flushers[id]?.cancel()
+                flushers[id] = nil
+                chunks[id] = nil
+                conversations.remove(at: index)
+                drafts[id] = nil
+                rooms[id] = nil
+                if selectedID == id { newChat() }
+            }
+        } catch {
+            actionError = "Couldn’t update the conversation."
+        }
+    }
+
+    public func dismissActionError() { actionError = nil }
+
+    public func startVoiceCall() async throws -> VoiceRoom { try await service.startVoiceCall() }
+
+    /// After a voice conversation, show it the way the web does: as a chat in history.
+    public func openAfterVoice(_ sessionID: String) async {
+        await refreshList()
+        if conversations.contains(where: { $0.id == sessionID }) {
+            select(sessionID)
+            await loadRoom(sessionID, refresh: true)
+        }
+    }
+
+    public func artifactURL(_ artifactID: String, audio: Bool) async throws -> URL {
+        try await service.artifactURL(artifactID, audio: audio)
+    }
+
+    /// Re-reads a conversation after a run so cards (calls, files) appear. Skips if a new run started.
+    private func reconcile(_ id: String) async {
+        guard rooms[id]?.phase.isRunning != true, rooms[id]?.loading != true,
+              let page = try? await service.messages(in: id, before: nil),
+              rooms[id]?.phase.isRunning != true else { return }
+        let current = rooms[id, default: Room()].messages
+        // Keep optimistic rows when the server snapshot looks older than what's on screen.
+        guard page.messages.filter({ $0.card == nil }).count >= current.filter({ $0.card == nil }).count else { return }
+        if page.messages != current { rooms[id, default: Room()].messages = page.messages }
+        rooms[id, default: Room()].older = page.older
+    }
+
+    private func start(_ draft: Draft, in id: String) {
+        let outgoing = ChatMessage(role: .user, text: draft.text, filenames: draft.files.map(\.lastPathComponent),
+                                   delivery: .sending)
+        let replyID = UUID().uuidString
+        rooms[id, default: Room()].messages.append(outgoing)
+        rooms[id, default: Room()].loaded = true
+        rooms[id, default: Room()].phase = .sending
+        rooms[id, default: Room()].sendRevision += 1
+
+        pending[id] = Task {
+            var accepted = false
+            var finished = false
+            do {
+                for try await event in service.send(draft, to: id) {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .accepted:
+                        accepted = true
+                        changeDelivery(outgoing.id, in: id, to: .confirmed)
+                        if rooms[id]?.phase == .sending { rooms[id, default: Room()].phase = .waiting }
+                    case .activity(let line):
+                        if messageIndex(replyID, in: id).map({ rooms[id]?.messages[$0].text.isEmpty == true }) ?? true {
+                            rooms[id, default: Room()].activity = line
+                        }
+                    case .reset:
+                        flushers[id]?.cancel()
+                        flushers[id] = nil
+                        chunks[id] = nil
+                        if let index = messageIndex(replyID, in: id) { rooms[id, default: Room()].messages[index].text = "" }
+                    case .delta(let text):
+                        rooms[id, default: Room()].activity = nil
+                        ensureReply(id: id, replyID: replyID)
+                        if rooms[id]?.phase != .stopping { rooms[id, default: Room()].phase = .responding }
+                        chunks[id, default: ""] += text
+                        if flushers[id] == nil {
+                            flushers[id] = Task {
+                                do { try await Task.sleep(for: .milliseconds(48)) } catch { return }
+                                flush(id: id)
+                            }
+                        }
+                    case .final(let text):
+                        rooms[id, default: Room()].activity = nil
+                        ensureReply(id: id, replyID: replyID)
+                        flush(id: id)
+                        if let index = messageIndex(replyID, in: id) {
+                            rooms[id, default: Room()].messages[index].text = text
+                        }
+                        if rooms[id]?.phase != .stopping { rooms[id, default: Room()].phase = .responding }
+                    case .finished:
+                        finished = true
+                        flush(id: id)
+                    }
+                }
+                guard finished else { throw ChatFailure.connectionLost }
+                rooms[id, default: Room()].activity = nil
+                let stopped = rooms[id]?.phase == .stopping
+                if !stopped { rooms[id, default: Room()].phase = .idle }
+                let replyText = messageIndex(replyID, in: id).flatMap { rooms[id]?.messages[$0].text } ?? ""
+                // New chats are named on the server after the first reply; cards arrive with the stored history.
+                Task {
+                    await reconcile(id)
+                    await refreshList()
+                    if !stopped { onReplyFinished?(id, replyText) }
+                    try? await Task.sleep(for: .seconds(5))
+                    await refreshList()
+                }
+            } catch {
+                if Task.isCancelled { return }
+                flush(id: id)
+                if case ChatFailure.notSubmitted = error, !accepted {
+                    // Restore only when doing so won't overwrite a newer draft.
+                    if drafts[id, default: .empty] == .empty { drafts[id] = draft }
+                    rooms[id, default: Room()].messages.removeAll { $0.id == outgoing.id }
+                } else if !accepted {
+                    changeDelivery(outgoing.id, in: id, to: .unconfirmed)
+                }
+                let message = (error as? ChatFailure)?.errorDescription ?? ChatFailure.connectionLost.errorDescription!
+                rooms[id, default: Room()].activity = nil
+                rooms[id, default: Room()].phase = .failed(message)
+            }
+            pending[id] = nil
+        }
+    }
+
+    private func ensureReply(id: String, replyID: String) {
+        if messageIndex(replyID, in: id) == nil {
+            rooms[id, default: Room()].messages.append(ChatMessage(id: replyID, role: .assistant, text: ""))
+        }
+    }
+
+    private func flush(id: String) {
+        flushers[id]?.cancel()
+        flushers[id] = nil
+        guard let text = chunks.removeValue(forKey: id),
+              let index = rooms[id]?.messages.lastIndex(where: { $0.role == .assistant }) else { return }
+        rooms[id, default: Room()].messages[index].text += text
+    }
+
+    private func messageIndex(_ message: String, in id: String) -> Int? {
+        rooms[id]?.messages.firstIndex { $0.id == message }
+    }
+
+    private func changeDelivery(_ message: String, in id: String, to delivery: ChatMessage.Delivery) {
+        if let index = messageIndex(message, in: id) {
+            rooms[id, default: Room()].messages[index].delivery = delivery
+        }
+    }
+}
+
+private func unique<T, ID: Hashable>(_ values: [T], by keyPath: KeyPath<T, ID>) -> [T] {
+    var seen = Set<ID>()
+    return values.filter { seen.insert($0[keyPath: keyPath]).inserted }
+}

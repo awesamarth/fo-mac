@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
+    <key>CFBundleName</key><string>Fo Mac</string>
+    <key>CFBundleDisplayName</key><string>Fo Mac</string>
+    <key>CFBundleExecutable</key><string>FoMac</string>
+    <key>CFBundleIdentifier</key><string>local.fo-mac.workspace</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>ATSApplicationFontsPath</key><string>Fonts</string>
+    <key>NSMicrophoneUsageDescription</key><string>Fo Mac uses the microphone while you talk with Fo in a voice conversation.</string>
+</dict>
+</plist>

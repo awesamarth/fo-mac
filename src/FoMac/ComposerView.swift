@@ -109,6 +109,9 @@ struct ComposerView: View {
                 .scrollContentBackground(.hidden)
                 .scrollIndicators(.never)
                 .focused($editing)
+                // New chat (and opening the composer) puts the cursor straight in the box, like Fo web.
+                .onAppear { Task { @MainActor in editing = true } }
+                .onChange(of: store.composerFocusRequest) { _, _ in Task { @MainActor in editing = true } }
                 .accessibilityLabel("Message")
                 .onKeyPress(.return, phases: .down) { press in
                     if press.modifiers.contains(.shift) || press.modifiers.contains(.option)

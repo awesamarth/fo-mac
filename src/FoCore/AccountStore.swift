@@ -191,6 +191,8 @@ public final class AccountStore {
                         case .file(let file):
                             let size = file.byteSize.map { " · \(ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file))" } ?? ""
                             return MadeByFo(id: message.id, title: file.filename, detail: file.kindLabel + size, card: card, date: date)
+                        case .notice:
+                            return nil
                         }
                     }
                 }

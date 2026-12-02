@@ -353,14 +353,19 @@ public struct NativeChatService: ChatService {
             struct Activity: Decodable { let line: String? }
             struct Tool: Decodable {
                 struct Meta: Decodable { let runningLabel: String? }
+                let id: String?
+                let name: String?
+                let arguments: JSONValue?
                 let displayLabel: String?
                 let displayMeta: Meta?
             }
+            struct ToolEnd: Decodable { let id: String?; let name: String? }
             let started: Marker?
             let userMessage: Marker?
             let reset: Marker?
             let agentActivity: Activity?
             let toolCall: Tool?
+            let toolEnd: ToolEnd?
             let textDelta: TextFrame?
             let textFinal: TextFrame?
             let runDone: End?
@@ -388,6 +393,11 @@ public struct NativeChatService: ChatService {
         if let line = frame.agentActivity?.line?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
             return .activity(line)
         }
+        if let tool = frame.toolCall, tool.name == "wait_for_user_input", let id = tool.id,
+           let request = InputRequest(toolCallID: id, arguments: tool.arguments) {
+            return .inputRequested(request)
+        }
+        if let end = frame.toolEnd, end.name == "wait_for_user_input", let id = end.id { return .inputSettled(id) }
         if let tool = frame.toolCall {
             let label = (tool.displayMeta?.runningLabel ?? tool.displayLabel)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return label.flatMap { $0.isEmpty ? nil : .activity($0) }

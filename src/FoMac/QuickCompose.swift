@@ -84,11 +84,14 @@ final class QuickCompose {
         self.panel = panel
         panel.contentView = NSHostingView(rootView: QuickComposeView(submit: { [weak self] text in self?.submit(text) },
                                                                      cancel: { [weak self] in self?.close() }))
-        if let screen = NSScreen.main ?? NSScreen.screens.first {
+        // Like Spotlight: open on the screen the mouse is on.
+        let mouse = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main ?? NSScreen.screens.first {
             let frame = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.maxY - frame.height * 0.28))
         }
-        NSApp.activate(ignoringOtherApps: true)
+        // Like Spotlight: the panel takes the keyboard without activating Fo Mac, so it works over any app and
+        // doesn't depend on macOS agreeing to switch apps.
         panel.makeKeyAndOrderFront(nil)
     }
 
@@ -96,7 +99,8 @@ final class QuickCompose {
 
     private func makePanel() -> QuickComposePanel {
         let panel = QuickComposePanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 74),
-                                      styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
+                                      styleMask: [.borderless, .fullSizeContentView, .nonactivatingPanel],
+                                      backing: .buffered, defer: false)
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -129,6 +133,9 @@ private struct QuickComposeView: View {
     let cancel: () -> Void
     @State private var text = ""
     @FocusState private var focused: Bool
+    #if DEBUG
+    @State private var demoObserver: NSObjectProtocol?
+    #endif
 
     var body: some View {
         HStack(spacing: 12) {
@@ -146,6 +153,27 @@ private struct QuickComposeView: View {
         .frame(width: 640, height: 74)
         .background(FoColors.field, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(FoColors.line, lineWidth: 1))
-        .onAppear { focused = true }
+        .onAppear {
+            focused = true
+            #if DEBUG
+            // Demo recordings only (debug builds): `local.fo-mac.demo.type` types its text here one key at a time,
+            // like a person, then presses Return. The panel, field and send path are the real ones.
+            demoObserver = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("local.fo-mac.demo.type"), object: nil, queue: .main) { note in
+                guard let message = note.object as? String else { return }
+                Task { @MainActor in
+                    for character in message {
+                        text.append(character)
+                        try? await Task.sleep(for: .milliseconds(Int.random(in: 45...95)))
+                    }
+                    try? await Task.sleep(for: .milliseconds(450))
+                    submit(text)
+                }
+            }
+            #endif
+        }
+        #if DEBUG
+        .onDisappear { if let demoObserver { DistributedNotificationCenter.default().removeObserver(demoObserver) } }
+        #endif
     }
 }

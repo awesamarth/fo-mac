@@ -76,6 +76,8 @@ struct WorkspaceView: View {
             Notifier.shared.start(store: store, account: account) { id in
                 store.select(id)
                 page = .chat
+                // "Fo needs your input" may come from a run started elsewhere: re-read so the code card shows.
+                Task { await store.refreshRoom() }
             }
             #if DEBUG
             let args = ProcessInfo.processInfo.arguments
@@ -89,6 +91,9 @@ struct WorkspaceView: View {
             dictation.cancel()
             if voice.active { voice.minimized = true }
             if id != nil { page = .chat }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if page == .chat { Task { await store.refreshRoom() } }
         }
         .onChange(of: page) { _, _ in
             dictation.cancel()

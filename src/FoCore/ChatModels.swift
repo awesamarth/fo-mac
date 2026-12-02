@@ -34,6 +34,15 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public enum Card: Equatable, Sendable {
         case call(CallRecord)
         case file(FileArtifact)
+        /// A small status chip in the transcript, like Fo web's "x.com login saved" or "Code entered".
+        case notice(Notice)
+    }
+
+    public struct Notice: Equatable, Sendable {
+        public enum Kind: Equatable, Sendable { case login, codeEntered, noCode }
+        public let kind: Kind
+        public let text: String
+        public init(kind: Kind, text: String) { self.kind = kind; self.text = text }
     }
 
     public init(id: String = UUID().uuidString, role: Role, text: String, filenames: [String] = [],
@@ -111,7 +120,41 @@ public struct ConversationPage: Equatable, Sendable {
 public struct MessagePage: Equatable, Sendable {
     public var messages: [ChatMessage]
     public var older: String?
-    public init(messages: [ChatMessage], older: String? = nil) { self.messages = messages; self.older = older }
+    /// Fo is waiting on an answer from you (its `wait_for_user_input` tool is still open).
+    public var awaitingInput: InputRequest?
+    public init(messages: [ChatMessage], older: String? = nil, awaitingInput: InputRequest? = nil) {
+        self.messages = messages; self.older = older; self.awaitingInput = awaitingInput
+    }
+}
+
+/// Fo web's awaiting-input card: Fo's `wait_for_user_input` tool asks you for a one-time code or a short answer.
+/// The answer is sent as an ordinary message while the tool waits; Wajo hands it to the waiting tool.
+public struct InputRequest: Equatable, Sendable {
+    public let toolCallID: String
+    public let question: String
+    public let hint: String?
+    public let isCode: Bool
+    public let codeLength: Int
+    /// Web's reply to the card's ✕ button.
+    public static let declineText = "I don't have the code."
+
+    public init(toolCallID: String, question: String, hint: String?, isCode: Bool, codeLength: Int) {
+        self.toolCallID = toolCallID; self.question = question; self.hint = hint
+        self.isCode = isCode; self.codeLength = codeLength
+    }
+
+    /// Reads the tool's arguments (an object, or JSON text). Nil when Fo collects the answer itself (from email).
+    public init?(toolCallID: String, arguments: JSONValue?) {
+        var args = arguments
+        if let text = arguments?.string, let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) {
+            args = decoded
+        }
+        if args?["answer_source"]?.string == "agent_email" { return nil }
+        let length = args?["code_length"]?.int ?? 6
+        self.init(toolCallID: toolCallID, question: args?["question"]?.string ?? "",
+                  hint: args?["hint"]?.nonEmpty, isCode: args?["input_kind"]?.string == "otp",
+                  codeLength: (4...12).contains(length) ? length : 6)
+    }
 }
 
 public enum RunEvent: Equatable, Sendable {
@@ -122,6 +165,10 @@ public enum RunEvent: Equatable, Sendable {
     case reset
     case delta(String)
     case final(String)
+    /// Fo is waiting for your answer (a code or a short reply).
+    case inputRequested(InputRequest)
+    /// The wait ended (answered here or elsewhere, timed out, or cancelled); the tool call ID.
+    case inputSettled(String)
     case finished
 }
 
@@ -191,6 +238,15 @@ public protocol ChatService: Sendable {
     func send(_ draft: Draft, to id: String) -> AsyncThrowingStream<RunEvent, Error>
     func stop(in id: String) async throws
     func edit(_ edit: ConversationEdit, in id: String) async throws
+    /// Hands an answer to Fo's waiting `wait_for_user_input` tool. Wajo replies at once; Fo's reply continues
+    /// on the waiting run, not on this request.
+    func answer(_ text: String, in id: String) async throws
+}
+
+public extension ChatService {
+    func answer(_ text: String, in id: String) async throws {
+        for try await event in send(Draft(text: text), to: id) where event == .finished { return }
+    }
 }
 
 public extension ChatService {

@@ -23,6 +23,8 @@ public final class ChatStore {
         public var phase: RunPhase = .idle
         /// Fo's latest progress line for the current run, shown until text arrives.
         public var activity: String?
+        /// Fo is waiting for a code or a short answer from you (Fo web's awaiting-input card).
+        public var awaitingInput: InputRequest?
         public var sendRevision = 0
         public var prependRevision = 0
 
@@ -48,6 +50,8 @@ public final class ChatStore {
     private var flushers: [String: Task<Void, Never>] = [:]
     private var chunks: [String: String] = [:]
     private var creating = false
+    /// Input requests answered from this Mac; a history snapshot taken before Wajo records the answer can't revive them.
+    private var answeredInputs = Set<String>()
     private var workspaceDraft = "draft"
 
     public init(service: any ChatService) { self.service = service }
@@ -92,7 +96,9 @@ public final class ChatStore {
         conversations = page.chats + conversations.filter { !fresh.contains($0.id) }
     }
 
-    public func newChat() { selectedID = nil; workspaceError = nil }
+    /// Bumped when the composer should take keyboard focus (New chat, opening a chat).
+    public private(set) var composerFocusRequest = 0
+    public func newChat() { selectedID = nil; workspaceError = nil; composerFocusRequest += 1 }
 
     /// Starts a new chat with `text`, as Fo web does for suggestion cards and "Try it".
     public func startChat(_ text: String, suggestionID: String? = nil) {
@@ -118,6 +124,7 @@ public final class ChatStore {
             guard rooms[id]?.phase.isRunning != true else { return }
             rooms[id, default: Room()].messages = unique(page.messages, by: \.id)
             rooms[id, default: Room()].older = page.older
+            rooms[id, default: Room()].awaitingInput = unanswered(page.awaitingInput)
             rooms[id, default: Room()].loaded = true
             rooms[id, default: Room()].phase = .idle
         } catch {
@@ -202,6 +209,80 @@ public final class ChatStore {
         }
     }
 
+    /// Answers Fo's open question (a code or a short reply). Like Fo web, the answer goes out as an ordinary
+    /// message while Fo's tool waits; Wajo passes it to the tool. A code shows as a "Code entered" chip, not the code.
+    public func answerInput(_ text: String) {
+        let answer = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let id = selectedID, let request = rooms[id]?.awaitingInput, !answer.isEmpty else { return }
+        let declined = answer == InputRequest.declineText
+        let chip: ChatMessage
+        if request.isCode || declined {
+            chip = ChatMessage(role: .assistant, text: "", delivery: .sending,
+                               card: .notice(.init(kind: declined ? .noCode : .codeEntered,
+                                                   text: declined ? "No code" : "Code entered")))
+        } else {
+            chip = ChatMessage(role: .user, text: answer, delivery: .sending)
+        }
+        answeredInputs.insert(request.toolCallID)
+        rooms[id, default: Room()].awaitingInput = nil
+        rooms[id, default: Room()].messages.append(chip)
+        rooms[id, default: Room()].sendRevision += 1
+        // Fo carries on in the run that asked; keep its stream (if this Mac has one) and show progress meanwhile.
+        if rooms[id]?.phase.isRunning != true { rooms[id, default: Room()].phase = .waiting }
+        rooms[id, default: Room()].activity = nil
+        Task {
+            do {
+                try await service.answer(answer, in: id)
+                changeDelivery(chip.id, in: id, to: .confirmed)
+            } catch {
+                if case ChatFailure.notSubmitted = error {
+                    // It didn't reach Fo: bring the card back.
+                    answeredInputs.remove(request.toolCallID)
+                    rooms[id, default: Room()].messages.removeAll { $0.id == chip.id }
+                    rooms[id, default: Room()].awaitingInput = request
+                    if pending[id] == nil { rooms[id, default: Room()].phase = .idle }
+                    actionError = "Couldn’t send that to Fo. Try again."
+                    return
+                }
+                changeDelivery(chip.id, in: id, to: .confirmed)
+            }
+            // With no live stream here (the question came while this Mac wasn't watching), follow along by reading history.
+            if pending[id] == nil { await followAfterAnswer(id) }
+        }
+    }
+
+    /// Re-reads history until Fo has replied (or asks something else), for answers given without a live stream.
+    private func followAfterAnswer(_ id: String) async {
+        let before = rooms[id]?.messages.filter { $0.role == .assistant && !$0.text.isEmpty }.count ?? 0
+        for _ in 0..<90 {
+            try? await Task.sleep(for: .seconds(2))
+            guard pending[id] == nil, let page = try? await service.messages(in: id, before: nil) else { continue }
+            let replies = page.messages.filter { $0.role == .assistant && !$0.text.isEmpty }.count
+            let next = page.awaitingInput.flatMap { answeredInputs.contains($0.toolCallID) ? nil : $0 }
+            if replies > before || next != nil {
+                rooms[id, default: Room()].messages = unique(page.messages, by: \.id)
+                rooms[id, default: Room()].older = page.older
+                rooms[id, default: Room()].awaitingInput = next
+                rooms[id, default: Room()].phase = .idle
+                if replies > before, let text = page.messages.last(where: { $0.role == .assistant && !$0.text.isEmpty })?.text {
+                    onReplyFinished?(id, text)
+                }
+                await refreshList()
+                return
+            }
+        }
+        if pending[id] == nil, rooms[id]?.phase == .waiting { rooms[id, default: Room()].phase = .idle }
+    }
+
+    /// Fo web's ✕ on the code card.
+    public func declineInput() { answerInput(InputRequest.declineText) }
+
+    /// Re-reads the open chat (for example when Fo asks for input from another device).
+    public func refreshRoom() async {
+        guard let id = selectedID, rooms[id]?.phase.isRunning != true else { return }
+        await loadRoom(id, refresh: true)
+    }
+
     public func edit(_ edit: ConversationEdit, id: String) async {
         actionError = nil
         do {
@@ -254,12 +335,13 @@ public final class ChatStore {
         guard page.messages.filter({ $0.card == nil }).count >= current.filter({ $0.card == nil }).count else { return }
         if page.messages != current { rooms[id, default: Room()].messages = page.messages }
         rooms[id, default: Room()].older = page.older
+        rooms[id, default: Room()].awaitingInput = unanswered(page.awaitingInput)
     }
 
     private func start(_ draft: Draft, in id: String) {
         let outgoing = ChatMessage(role: .user, text: draft.text, filenames: draft.files.map(\.lastPathComponent),
                                    delivery: .sending)
-        let replyID = UUID().uuidString
+        var replyID = UUID().uuidString
         rooms[id, default: Room()].messages.append(outgoing)
         rooms[id, default: Room()].loaded = true
         rooms[id, default: Room()].phase = .sending
@@ -287,6 +369,7 @@ public final class ChatStore {
                         if let index = messageIndex(replyID, in: id) { rooms[id, default: Room()].messages[index].text = "" }
                     case .delta(let text):
                         rooms[id, default: Room()].activity = nil
+                        replyID = replyAfterAnswers(id: id, replyID: replyID)
                         ensureReply(id: id, replyID: replyID)
                         if rooms[id]?.phase != .stopping { rooms[id, default: Room()].phase = .responding }
                         chunks[id, default: ""] += text
@@ -298,12 +381,20 @@ public final class ChatStore {
                         }
                     case .final(let text):
                         rooms[id, default: Room()].activity = nil
+                        replyID = replyAfterAnswers(id: id, replyID: replyID)
                         ensureReply(id: id, replyID: replyID)
                         flush(id: id)
                         if let index = messageIndex(replyID, in: id) {
                             rooms[id, default: Room()].messages[index].text = text
                         }
                         if rooms[id]?.phase != .stopping { rooms[id, default: Room()].phase = .responding }
+                    case .inputRequested(let request):
+                        guard !answeredInputs.contains(request.toolCallID) else { break }
+                        flush(id: id)
+                        rooms[id, default: Room()].activity = nil
+                        rooms[id, default: Room()].awaitingInput = request
+                    case .inputSettled(let toolCallID):
+                        if rooms[id]?.awaitingInput?.toolCallID == toolCallID { rooms[id, default: Room()].awaitingInput = nil }
                     case .finished:
                         finished = true
                         flush(id: id)
@@ -340,6 +431,18 @@ public final class ChatStore {
         }
     }
 
+    /// After you answer Fo's question mid-run, its next words start a new bubble below your answer.
+    private func replyAfterAnswers(id: String, replyID: String) -> String {
+        guard let messages = rooms[id]?.messages, let index = messages.firstIndex(where: { $0.id == replyID }),
+              messages[(index + 1)...].contains(where: { $0.card != nil || $0.role == .user }) else { return replyID }
+        flush(id: id)
+        return UUID().uuidString
+    }
+
+    private func unanswered(_ request: InputRequest?) -> InputRequest? {
+        request.flatMap { answeredInputs.contains($0.toolCallID) ? nil : $0 }
+    }
+
     private func ensureReply(id: String, replyID: String) {
         if messageIndex(replyID, in: id) == nil {
             rooms[id, default: Room()].messages.append(ChatMessage(id: replyID, role: .assistant, text: ""))
@@ -350,7 +453,7 @@ public final class ChatStore {
         flushers[id]?.cancel()
         flushers[id] = nil
         guard let text = chunks.removeValue(forKey: id),
-              let index = rooms[id]?.messages.lastIndex(where: { $0.role == .assistant }) else { return }
+              let index = rooms[id]?.messages.lastIndex(where: { $0.role == .assistant && $0.card == nil }) else { return }
         rooms[id, default: Room()].messages[index].text += text
     }
 

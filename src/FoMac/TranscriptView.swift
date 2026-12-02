@@ -44,7 +44,11 @@ struct TranscriptView: View {
                     MessageBubble(message: message, reserve: columnWidth * 0.2,
                                   link: { [store] id, audio in try await store.artifactURL(id, audio: audio) })
                 }
-                if showsTyping {
+                if let request = room.awaitingInput {
+                    InputRequestCard(request: request, busy: room.phase.isRunning && room.phase != .waiting,
+                                     submit: { store.answerInput($0) }, decline: { store.declineInput() })
+                        .id(request.toolCallID)
+                } else if showsTyping {
                     TypingBubble(activity: room.activity)
                 }
                 if case .failed(let reason) = room.phase {
@@ -198,6 +202,7 @@ private struct MessageBubble: View {
                 switch card {
                 case .call(let call): CallCardView(call: call, link: link)
                 case .file(let file): FileCardView(file: file, link: link)
+                case .notice(let notice): NoticeChip(notice: notice, sending: message.delivery == .sending)
                 }
                 Spacer(minLength: 0)
             }
@@ -298,3 +303,101 @@ private struct TypingBubble: View {
 private extension View {
     func foregroundLines(_ size: CGFloat) -> some View { foLines(size, lineHeight: 24) }
 }
+
+/// Fo web's status chip: "x.com login saved", "Code entered".
+private struct NoticeChip: View {
+    let notice: ChatMessage.Notice
+    var sending = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: notice.kind == .login ? "key" : "questionmark.circle")
+                .font(.system(size: 14))
+                .foregroundStyle(FoColors.muted)
+            Image(systemName: notice.kind == .noCode ? "xmark" : "checkmark")
+                .font(.system(size: 11, weight: .semibold))
+            Text(notice.text).font(.inter(14))
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(FoColors.assistantBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .opacity(sending ? 0.6 : 1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(notice.text)
+    }
+}
+
+/// Fo web's awaiting-input card: Fo asks for a one-time code (or a short answer) and waits for it.
+private struct InputRequestCard: View {
+    let request: InputRequest
+    let busy: Bool
+    let submit: (String) -> Void
+    let decline: () -> Void
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var canSubmit: Bool { !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            FoAvatar(size: 30).padding(.top, request.question.isEmpty ? 10 : 2)
+            VStack(alignment: .leading, spacing: 10) {
+                if !request.question.isEmpty {
+                    Text(request.question)
+                        .font(.inter(15))
+                        .foregroundStyle(FoColors.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                HStack(spacing: 8) {
+                    TextField(request.isCode ? "Enter the code" : "Type your answer…", text: $text)
+                        .textFieldStyle(.plain)
+                        .font(request.isCode ? .system(size: 16, weight: .medium, design: .monospaced) : .inter(16))
+                        .focused($focused)
+                        .onSubmit { send() }
+                        .padding(.horizontal, 14)
+                        .frame(width: request.isCode ? 240 : 360, height: 40)
+                        .background(FoColors.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(focused ? FoColors.muted : FoColors.line, lineWidth: 1.5))
+                        .accessibilityLabel(request.isCode ? "Verification code" : "Your answer")
+                    Button(action: send) {
+                        Text("Enter").font(.inter(15, .medium))
+                            .foregroundStyle(canSubmit ? FoColors.canvas : FoColors.muted)
+                            .padding(.horizontal, 18).frame(height: 40)
+                            .background(canSubmit ? FoColors.text : FoColors.field, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSubmit)
+                    if request.isCode {
+                        Rectangle().fill(FoColors.line).frame(width: 1, height: 22)
+                        Button(action: decline) {
+                            Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
+                                .frame(width: 32, height: 32).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(FoColors.muted)
+                        .disabled(busy)
+                        .help("I don't have the code")
+                        .accessibilityLabel("I don't have the code")
+                    }
+                }
+                .padding(6)
+                .background(FoColors.assistantBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(FoColors.line, lineWidth: 1))
+                if let hint = request.hint {
+                    Text(hint).font(.inter(13)).foregroundStyle(FoColors.muted)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .onAppear { Task { @MainActor in focused = true } }
+    }
+
+    private func send() {
+        guard canSubmit else { return }
+        submit(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+}
+

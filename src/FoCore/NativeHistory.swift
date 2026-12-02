@@ -40,7 +40,7 @@ public enum JSONValue: Decodable, Equatable, Sendable {
 enum NativeHistory {
     struct Events: Decodable {
         struct Event: Decodable {
-            struct Call: Decodable { let id: String?; let name: String?; let arguments: JSONValue? }
+            struct Call: Decodable { let id: String?; let name: String?; let arguments: JSONValue?; let displayMeta: JSONValue? }
             struct Response: Decodable { let id: String?; let name: String?; let response: JSONValue?; let isError: Bool? }
             struct File: Decodable { let filename: String? }
             let id: String?
@@ -99,6 +99,10 @@ enum NativeHistory {
         var replyCalls: [String: String] = [:]      // tool call id → reply text
         var recipients: [String: String] = [:]      // place_call id → recipient name
         var callNames: [String: String] = [:]       // call_id → recipient name
+        var waits: [String: InputRequest] = [:]     // wait_for_user_input id → request
+        var waitLabels: [String: String] = [:]      // wait id → Fo's failed label
+        var answered = Set<String>()
+        var pendingWait: (request: InputRequest, time: Date, order: Int)?
         var order = 0
 
         for event in history.events ?? [] {
@@ -109,9 +113,34 @@ enum NativeHistory {
                 guard let id = call.id, let name = call.name else { continue }
                 if let field = replyTools[name], let text = call.arguments?[field]?.nonEmpty { replyCalls[id] = text }
                 if name == "place_call", let recipient = call.arguments?["recipient_name"]?.nonEmpty { recipients[id] = recipient }
+                if name == "wait_for_user_input", let request = InputRequest(toolCallID: id, arguments: call.arguments) {
+                    waits[id] = request
+                    waitLabels[id] = call.displayMeta?["failedLabel"]?.nonEmpty
+                    pendingWait = (request, lastTime, order)
+                }
             }
-            for response in event.toolResponses ?? [] where response.isError != true {
+            for response in event.toolResponses ?? [] {
                 guard let id = response.id else { continue }
+                if let request = waits[id] {
+                    // Fo web: a code shows as a "Code entered" chip, never as the code itself; a typed answer as your message.
+                    answered.insert(id)
+                    if pendingWait?.request.toolCallID == id { pendingWait = nil }
+                    let result = response.response
+                    let status = result?["status"]?.string
+                    let message: ChatMessage
+                    if status == "answered", !request.isCode, let answer = result?["answer"]?.nonEmpty {
+                        message = ChatMessage(id: "answer-\(id)", role: .user, text: answer)
+                    } else if status == "answered" {
+                        message = ChatMessage(id: "answer-\(id)", role: .assistant, text: "",
+                                              card: .notice(.init(kind: .codeEntered, text: request.isCode ? "Code entered" : "Answered")))
+                    } else {
+                        message = ChatMessage(id: "answer-\(id)", role: .assistant, text: "",
+                                              card: .notice(.init(kind: .noCode, text: waitLabels[id] ?? "No code")))
+                    }
+                    rows.append(Row(time: lastTime, order: order, run: event.runId, message: message))
+                    continue
+                }
+                guard response.isError != true else { continue }
                 if response.name == "place_call", let callID = response.response?["call_id"]?.nonEmpty, let name = recipients[id] {
                     callNames[callID] = name
                 }
@@ -122,6 +151,14 @@ enum NativeHistory {
                     rows.append(Row(time: lastTime, order: order, run: event.runId,
                                     message: ChatMessage(id: "reply-\(id)", role: .assistant, text: text, channel: surface)))
                 }
+            }
+            // Fo web's chip for a login saved through Wajo's secure form.
+            if author == "system:credential-saved", let id = event.id {
+                let site = (try? /saved my login for (\S+?)\.?\s/.firstMatch(in: (event.text ?? "") + " "))?.output.1
+                let text = site.map { "\($0) login saved" } ?? "Login saved"
+                rows.append(Row(time: lastTime, order: order, run: event.runId,
+                                message: ChatMessage(id: id, role: .assistant, text: "", card: .notice(.init(kind: .login, text: text)))))
+                continue
             }
             guard let id = event.id, !id.isEmpty, author == "user" || author == "assistant",
                   event.error?.isEmpty != false else { continue }
@@ -151,7 +188,12 @@ enum NativeHistory {
                 rows.insert(Row(time: time, order: Int.max, run: run, message: message), at: index)
             }
         }
-        return MessagePage(messages: rows.map(\.message))
+        // Still waiting: the latest request has no answer and is recent (web stops waiting after about 11 minutes).
+        let awaiting = pendingWait.flatMap { wait -> InputRequest? in
+            guard !answered.contains(wait.request.toolCallID), Date.now.timeIntervalSince(wait.time) < 15 * 60 else { return nil }
+            return wait.request
+        }
+        return MessagePage(messages: rows.map(\.message), awaitingInput: awaiting)
     }
 
     private static func card(for artifact: Artifacts.Artifact, id: String, names: [String: String]) -> ChatMessage.Card? {

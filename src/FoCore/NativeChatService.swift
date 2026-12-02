@@ -335,7 +335,7 @@ public struct NativeChatService: ChatService {
                 accepted = true
             }
             if event != .accepted { continuation.yield(event) }
-            if event == .finished { return }
+            if event == .finished || event == .steered { return }
         }
         // Do not silently retry the POST when transport ends without a terminal frame.
         throw ChatFailure.connectionLost
@@ -369,6 +369,7 @@ public struct NativeChatService: ChatService {
             let textDelta: TextFrame?
             let textFinal: TextFrame?
             let runDone: End?
+            let steered: Marker?
             let error: Marker?
         }
         struct Envelope: Decodable { let result: Frame? }
@@ -380,6 +381,7 @@ public struct NativeChatService: ChatService {
             else { frame = try decoder.decode(Frame.self, from: data) }
         } catch { throw ChatFailure.connectionLost }
         if frame.error != nil { throw ChatFailure.runFailed }
+        if frame.steered != nil { return .steered }
         if let end = frame.runDone {
             let status = end.status?.lowercased().replacingOccurrences(of: "agent_run_status_", with: "")
             switch status {

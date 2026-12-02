@@ -169,6 +169,8 @@ public enum RunEvent: Equatable, Sendable {
     case inputRequested(InputRequest)
     /// The wait ended (answered here or elsewhere, timed out, or cancelled); the tool call ID.
     case inputSettled(String)
+    /// This message joined Fo's reply in progress (a mid-run "steer"); that reply continues on its own stream.
+    case steered
     case finished
 }
 

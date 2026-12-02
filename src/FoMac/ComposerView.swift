@@ -87,14 +87,6 @@ struct ComposerView: View {
 
     private var editor: some View {
         ZStack(alignment: .topLeading) {
-            // Measures the wrapped draft so the pill grows by whole lines, like the web textarea.
-            Text(store.draft.text.isEmpty ? " " : store.draft.text + (store.draft.text.hasSuffix("\n") ? " " : ""))
-                .font(.inter(16))
-                .foLines(16, lineHeight: Self.lineHeight)
-                .padding(.horizontal, 5)
-                .fixedSize(horizontal: false, vertical: true)
-                .hidden()
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { textHeight = $0 }
             if store.draft.text.isEmpty {
                 Text("Ask Fo anything...")
                     .font(.inter(16))
@@ -120,7 +112,21 @@ struct ComposerView: View {
                     return .ignored
                 }
         }
-        .frame(height: min(max(textHeight, Self.lineHeight), Self.lineHeight * Self.maxLines))
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(height: min(max(textHeight, Self.lineHeight), Self.lineHeight * Self.maxLines), alignment: .top)
+        // Measures the wrapped draft so the pill grows by whole lines, like the web textarea. It sits in the
+        // background so a long draft can't push the editor past the pill; past 8 lines the editor scrolls.
+        .background(alignment: .top) {
+            Text(store.draft.text.isEmpty ? " " : store.draft.text + (store.draft.text.hasSuffix("\n") ? " " : ""))
+                .font(.inter(16))
+                .foLines(16, lineHeight: Self.lineHeight)
+                .padding(.horizontal, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .hidden()
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { textHeight = $0 }
+        }
+        .clipped()
         // Web textarea: 8pt top/bottom, 4pt leading, 14pt trailing.
         .padding(.vertical, 8)
         .padding(.leading, 2)
@@ -146,7 +152,11 @@ struct ComposerView: View {
                     .help(on ? "Stop Dictation" : "Dictate a Message (hold \(HoldKey.current?.label ?? "Right ⌥ Option"))")
                     .contextMenu { MicrophoneMenuItems() }
             }
-            if running {
+            if running && store.canSend {
+                // Fo web: with text typed mid-reply, Stop steps back and Send adds the text to Fo's reply.
+                circleButton("stop.fill", label: "Stop response", filled: false) { Task { await store.stop() } }
+                circleButton("arrow.up", label: "Send message", filled: true) { store.send() }
+            } else if running {
                 circleButton("stop.fill", label: "Stop response", filled: true) { Task { await store.stop() } }
                     .disabled(phase == .stopping)
             } else if store.canSend {
@@ -198,6 +208,7 @@ struct ComposerView: View {
     private var notice: String? {
         if store.creatingChat { return "Starting chat…" }
         if let error = dictation?.error { return error }
+        if let reason = store.sendBlockedReason { return reason }
         if let error = store.workspaceError, store.selectedID == nil { return error }
         return nil
     }

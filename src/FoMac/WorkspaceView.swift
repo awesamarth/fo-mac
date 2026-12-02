@@ -65,6 +65,7 @@ struct WorkspaceView: View {
         .environment(dictation)
         .onAppear {
             HoldToTalk.shared.install()
+            TextKeys.install()
             HoldToTalk.shared.begin = {
                 guard page == .chat, !voice.active, account != nil, !dictation.active else { return false }
                 dictation.start(store: store, account: account)

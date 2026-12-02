@@ -52,6 +52,8 @@ public final class ChatStore {
     private var creating = false
     /// Input requests answered from this Mac; a history snapshot taken before Wajo records the answer can't revive them.
     private var answeredInputs = Set<String>()
+    /// Messages sent while Fo was already replying, by outgoing message ID.
+    private var steerTasks: [String: Task<Void, Never>] = [:]
     private var workspaceDraft = "draft"
 
     public init(service: any ChatService) { self.service = service }
@@ -63,7 +65,21 @@ public final class ChatStore {
         set { drafts[draftDestination] = newValue }
     }
     public var selectedChat: Conversation? { conversations.first { $0.id == selectedID } }
-    public var canSend: Bool { draft.canSend && !room.phase.isRunning && !creating && !room.loading && (selectedID == nil || room.loaded) }
+    public var canSend: Bool {
+        guard draft.canSend, !creating, !room.loading, selectedID == nil || room.loaded else { return false }
+        switch room.phase {
+        case .idle, .failed: return true
+        // Like Fo web, text can join Fo's reply in progress; files can't.
+        case .waiting, .responding: return draft.files.isEmpty
+        case .sending, .stopping: return false
+        }
+    }
+
+    /// Why Send is unavailable while Fo replies (Fo web's wording).
+    public var sendBlockedReason: String? {
+        guard selectedID != nil, room.phase == .waiting || room.phase == .responding, !draft.files.isEmpty else { return nil }
+        return "Remove the attached files first: only text can be added to a running turn."
+    }
     public var creatingChat: Bool { creating }
     public var hasActiveRun: Bool { creating || rooms.values.contains { $0.phase.isRunning } }
     public var allowsAttachments: Bool { service.allowsAttachments }
@@ -170,7 +186,7 @@ public final class ChatStore {
         let submitted = draft
         if let id = selectedID {
             draft = .empty
-            start(submitted, in: id)
+            start(submitted, in: id, steering: rooms[id]?.phase.isRunning == true)
         } else {
             workspaceError = nil
             creating = true
@@ -338,22 +354,39 @@ public final class ChatStore {
         rooms[id, default: Room()].awaitingInput = unanswered(page.awaitingInput)
     }
 
-    private func start(_ draft: Draft, in id: String) {
+    /// `steering`: Fo is already replying here. Wajo adds the message to that reply (its stream carries on with
+    /// Fo's updated answer) or, if the reply ended meanwhile, starts a new one on this request.
+    private func start(_ draft: Draft, in id: String, steering: Bool = false) {
         let outgoing = ChatMessage(role: .user, text: draft.text, filenames: draft.files.map(\.lastPathComponent),
                                    delivery: .sending)
         var replyID = UUID().uuidString
         rooms[id, default: Room()].messages.append(outgoing)
         rooms[id, default: Room()].loaded = true
-        rooms[id, default: Room()].phase = .sending
+        if !steering { rooms[id, default: Room()].phase = .sending }
         rooms[id, default: Room()].sendRevision += 1
 
-        pending[id] = Task {
+        let task = Task {
             var accepted = false
             var finished = false
+            var ownsRun = !steering
             do {
                 for try await event in service.send(draft, to: id) {
                     try Task.checkCancellation()
+                    if event == .steered {
+                        // Delivered into the reply in progress; that stream shows Fo's answer.
+                        changeDelivery(outgoing.id, in: id, to: .confirmed)
+                        return
+                    }
+                    if steering, !ownsRun {
+                        // Fo's earlier reply had already ended, so this request carries a new one.
+                        ownsRun = true
+                        if pending[id] == nil {
+                            pending[id] = steerTasks[outgoing.id]
+                            if rooms[id]?.phase.isRunning != true { rooms[id, default: Room()].phase = .waiting }
+                        }
+                    }
                     switch event {
+                    case .steered: break
                     case .accepted:
                         accepted = true
                         changeDelivery(outgoing.id, in: id, to: .confirmed)
@@ -416,6 +449,17 @@ public final class ChatStore {
             } catch {
                 if Task.isCancelled { return }
                 flush(id: id)
+                if steering, !ownsRun {
+                    // Fo's reply in progress is untouched; only this message failed.
+                    if case ChatFailure.notSubmitted = error, !accepted {
+                        if drafts[id, default: .empty] == .empty { drafts[id] = draft }
+                        rooms[id, default: Room()].messages.removeAll { $0.id == outgoing.id }
+                    } else if !accepted {
+                        changeDelivery(outgoing.id, in: id, to: .unconfirmed)
+                    }
+                    actionError = (error as? ChatFailure)?.errorDescription ?? ChatFailure.connectionLost.errorDescription!
+                    return
+                }
                 if case ChatFailure.notSubmitted = error, !accepted {
                     // Restore only when doing so won't overwrite a newer draft.
                     if drafts[id, default: .empty] == .empty { drafts[id] = draft }
@@ -427,7 +471,13 @@ public final class ChatStore {
                 rooms[id, default: Room()].activity = nil
                 rooms[id, default: Room()].phase = .failed(message)
             }
-            pending[id] = nil
+            if pending[id] == steerTasks[outgoing.id] || !steering { pending[id] = nil }
+        }
+        if steering {
+            steerTasks[outgoing.id] = task
+            Task { _ = await task.result; steerTasks[outgoing.id] = nil }
+        } else {
+            pending[id] = task
         }
     }
 

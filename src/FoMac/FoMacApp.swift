@@ -104,10 +104,34 @@ struct FoMacApp: App {
             }
         }
 
-        MenuBarExtra("Fo", systemImage: "bubble.left") {
+        MenuBarExtra {
             MenuBarActions(store: store, quick: quick)
+        } label: {
+            Image(nsImage: CallStatus.shared.active ? Self.menuBarCallIcon : Self.menuBarIcon)
+                .accessibilityLabel(CallStatus.shared.active ? "Fo, call in progress" : "Fo")
         }
     }
+
+    /// Fo's face with a dot beside it while a call is on, so you can tell Fo is listening from any app.
+    private static let menuBarCallIcon: NSImage = {
+        let face = menuBarIcon
+        let image = NSImage(size: NSSize(width: 25, height: 18), flipped: false) { _ in
+            face.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18))
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 19.5, y: 6, width: 5.5, height: 5.5)).fill()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
+
+    /// Fo's round face as a template image, so macOS tints it for light and dark menu bars.
+    private static let menuBarIcon: NSImage = {
+        let image = Bundle.main.image(forResource: "fo-menubar") ?? NSImage(systemSymbolName: "face.smiling", accessibilityDescription: "Fo")!
+        image.size = NSSize(width: 18, height: 18)
+        image.isTemplate = true
+        return image
+    }()
 
     @MainActor private static func developmentWorkspace() -> ChatStore? {
         #if DEBUG
@@ -154,6 +178,11 @@ private struct MenuBarActions: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        if CallStatus.shared.active {
+            Button("Show Call") { CallStatus.shared.show?(); showWorkspaceWindow(openWindow) }
+            Button("End Call") { CallStatus.shared.end?() }
+            Divider()
+        }
         Button("Open Fo") { showWorkspaceWindow(openWindow) }
         if let store {
             Button(quick.shortcutLabel.isEmpty ? "Quick Compose" : "Quick Compose (\(quick.shortcutLabel))") { quick.show() }

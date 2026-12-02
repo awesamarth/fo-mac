@@ -27,6 +27,7 @@ rm -rf "$icon_out"
 mkdir -p "$app/Contents/Resources/Fonts"
 install -m 644 src/Resources/Fonts/* "$app/Contents/Resources/Fonts/"
 install -m 644 src/Resources/fo-avatar.png "$app/Contents/Resources/fo-avatar.png"
+install -m 644 src/Resources/fo-menubar.png "src/Resources/fo-menubar@2x.png" "$app/Contents/Resources/"
 # Fo web's notification chime (two sine tones), used as the notification sound.
 install -m 644 src/Resources/fo-chime.wav "$app/Contents/Resources/fo-chime.wav"
 install -m 644 src/Resources/Doodles/*.png "$app/Contents/Resources/"

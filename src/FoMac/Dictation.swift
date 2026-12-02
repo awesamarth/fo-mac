@@ -162,7 +162,7 @@ final class DictationStream: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
     private var sending = true
     private var closed = false
     private var sentBytes = 0
-    private static let log = Logger(subsystem: "local.fo-mac.workspace", category: "dictation")
+    private static let log = Logger(subsystem: "local.fo-mac.app", category: "dictation")
 
     init(token: String, language: String, deviceUID: String?, onEvent: @escaping @Sendable (Event) -> Void) throws {
         self.onEvent = onEvent

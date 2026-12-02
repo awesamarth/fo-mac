@@ -57,12 +57,29 @@ final class Microphones {
 
     // MARK: CoreAudio
 
-    private static func address(_ selector: AudioObjectPropertySelector,
+    nonisolated private static func address(_ selector: AudioObjectPropertySelector,
                                 scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
     }
 
-    private static func defaultInputID() -> AudioDeviceID? {
+    /// The system's default input right now.
+    nonisolated static var systemDefaultInput: AudioDeviceID? { defaultInputID() }
+
+    /// Sets the system's default input. Returns false if macOS refused.
+    @discardableResult
+    nonisolated static func setSystemDefaultInput(_ id: AudioDeviceID) -> Bool {
+        var value = id
+        var address = address(kAudioHardwarePropertyDefaultInputDevice)
+        return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+                                          UInt32(MemoryLayout<AudioDeviceID>.size), &value) == noErr
+    }
+
+    nonisolated static func isBluetooth(_ id: AudioDeviceID) -> Bool {
+        let transport = transportType(id)
+        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    nonisolated private static func defaultInputID() -> AudioDeviceID? {
         var id = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = address(kAudioHardwarePropertyDefaultInputDevice)
@@ -80,8 +97,9 @@ final class Microphones {
             guard inputChannels(id) > 0, let uid = string(id, kAudioDevicePropertyDeviceUID),
                   let name = string(id, kAudioObjectPropertyName) else { return nil }
             let transport = transportType(id)
-            // Skip aggregate/virtual devices macOS creates for voice processing.
-            if transport == kAudioDeviceTransportTypeAggregate, uid.hasPrefix("VPAUAggregateAudioDevice") { return nil }
+            // Skip aggregate devices: macOS creates hidden ones for voice processing and default-device routing
+            // (named after the speakers/headphones), and they aren't microphones you'd pick.
+            if transport == kAudioDeviceTransportTypeAggregate { return nil }
             return Device(id: id, uid: uid, name: name,
                           bluetooth: transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE,
                           builtIn: transport == kAudioDeviceTransportTypeBuiltIn)
@@ -99,7 +117,7 @@ final class Microphones {
         return list.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
-    private static func transportType(_ id: AudioDeviceID) -> UInt32 {
+    nonisolated private static func transportType(_ id: AudioDeviceID) -> UInt32 {
         var value: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         var address = address(kAudioDevicePropertyTransportType)
@@ -124,9 +142,16 @@ struct MicrophoneMenuItems: View {
         Picker("Microphone", selection: $mics.choice) {
             Text(mics.automaticLabel).tag("")
             ForEach(mics.devices) { device in
-                Text(device.bluetooth ? "\(device.name) (lower audio quality)" : device.name).tag(device.uid)
+                Text(Self.label(device)).tag(device.uid)
             }
         }
         .pickerStyle(.inline)
+    }
+
+    /// Bluetooth headsets share one name for their speaker and mic, so say it's the mic, and that it lowers quality.
+    static func label(_ device: Microphones.Device) -> String {
+        guard device.bluetooth else { return device.name }
+        let mic = device.name.localizedCaseInsensitiveContains("mic") ? device.name : "\(device.name) microphone"
+        return "\(mic) (lowers headphone quality)"
     }
 }

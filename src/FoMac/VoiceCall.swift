@@ -11,7 +11,19 @@ import SwiftUI
 final class VoiceCall {
     enum Phase: Equatable { case idle, preparing, live, ending, failed(String) }
 
-    private(set) var phase: Phase = .idle
+    private(set) var phase: Phase = .idle {
+        didSet { CallStatus.shared.active = phase == .live || phase == .preparing }
+    }
+    /// The call keeps running while you use the rest of the app; a bar at the top of the window stands in for it.
+    var minimized = false
+    /// Fo is in the room. Fo's agent doesn't publish LiveKit's `lk.agent.state`, so this and `agentSpeaking` come from
+    /// the room itself, as on Android: presence from the participant list, speaking from the loudness of Fo's audio.
+    private(set) var agentJoined = false
+    private(set) var agentSpeaking = false
+    private var monitor: Task<Void, Never>?
+    private var meter: AgentLevelMeter?
+    private weak var meteredTrack: RemoteAudioTrack?
+    private weak var store: ChatStore?
     private(set) var session: Session?
     private(set) var muted = false
     private(set) var sessionID: String?
@@ -28,6 +40,10 @@ final class VoiceCall {
         attempt = ticket
         phase = .preparing
         muted = false
+        minimized = false
+        agentJoined = false
+        agentSpeaking = false
+        self.store = store
         Task {
             guard await Self.microphoneAllowed() else {
                 fail("Fo Mac needs the microphone. Allow it in System Settings › Privacy & Security › Microphone.", ticket)
@@ -40,7 +56,7 @@ final class VoiceCall {
                                       options: SessionOptions(preConnectAudio: false, agentConnectTimeout: 25))
                 self.session = session
                 sessionID = room.sessionID
-                Self.applyMicrophone()
+                await Self.prepareAudio()
                 await session.start()
                 guard attempt == ticket else { await session.end(); return }
                 if let error = session.error {
@@ -48,6 +64,7 @@ final class VoiceCall {
                     await session.end()
                 } else {
                     phase = .live
+                    startMonitor(session)
                 }
             } catch {
                 fail((error as? VoiceFailure)?.errorDescription ?? VoiceFailure.network.errorDescription!, ticket)
@@ -73,10 +90,12 @@ final class VoiceCall {
         guard phase == .live || phase == .preparing else { dismiss(); return }
         attempt = UUID()
         phase = .ending
+        stopMonitor()
         let session = self.session
         let sessionID = self.sessionID
         Task {
             await session?.end()
+            Self.restoreAudio()
             self.session = nil
             phase = .idle
             if let sessionID { await store.openAfterVoice(sessionID) }
@@ -91,27 +110,121 @@ final class VoiceCall {
 
     func dismiss() {
         attempt = UUID()
+        stopMonitor()
         let session = self.session
         self.session = nil
         phase = .idle
-        Task { await session?.end() }
+        Task { await session?.end(); Self.restoreAudio() }
     }
 
     private func fail(_ message: String, _ ticket: UUID) {
         guard attempt == ticket else { return }
         phase = .failed(message)
+        stopMonitor()
+        Self.restoreAudio()
     }
 
-    /// Uses the microphone picked in Fo (Automatic avoids Bluetooth headset mics, which drop the headphones into
-    /// low-quality call audio) and keeps LiveKit's ducking of other audio to a minimum.
-    static func applyMicrophone() {
-        let manager = AudioManager.shared
-        manager.duckingLevel = .min
-        guard let wanted = Microphones.shared.resolved else { return }
-        if let device = manager.inputDevices.first(where: { $0.deviceId == wanted.uid })
-            ?? manager.inputDevices.first(where: { $0.name == wanted.name }) {
-            manager.inputDevice = device
+    /// Android's approach: watch for Fo in the room, and call it "speaking" when its audio gets loud (≥0.3), until it
+    /// has stayed quiet (<0.12) for a moment. If Fo leaves after joining, the call is over.
+    private func startMonitor(_ session: Session) {
+        stopMonitor()
+        let meter = AgentLevelMeter()
+        self.meter = meter
+        monitor = Task { [weak self] in
+            var goneSince: Date?
+            var quietSince: Date?
+            while !Task.isCancelled {
+                guard let self else { return }
+                let room = session.room
+                let fo = room.agentParticipants.values.first ?? room.remoteParticipants.values.first
+                if let fo {
+                    goneSince = nil
+                    if !agentJoined { agentJoined = true }
+                    if let track = fo.audioTracks.compactMap({ $0.track as? RemoteAudioTrack }).first, track !== meteredTrack {
+                        meteredTrack?.remove(audioRenderer: meter)
+                        track.add(audioRenderer: meter)
+                        meteredTrack = track
+                    }
+                } else if agentJoined {
+                    // Fo left (e.g. it ended the call) but the room is still open: end it here too, after a short grace.
+                    goneSince = goneSince ?? .now
+                    if Date.now.timeIntervalSince(goneSince!) > 2, let store {
+                        remoteEnded(store: store)
+                        return
+                    }
+                }
+                let level = meter.level
+                if level >= 0.3 {
+                    quietSince = nil
+                    if !agentSpeaking { agentSpeaking = true }
+                } else if agentSpeaking, level < 0.12 {
+                    quietSince = quietSince ?? .now
+                    if Date.now.timeIntervalSince(quietSince!) > 0.7 { agentSpeaking = false; quietSince = nil }
+                } else {
+                    quietSince = nil
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
         }
+    }
+
+    private func stopMonitor() {
+        monitor?.cancel()
+        monitor = nil
+        if let meter { meteredTrack?.remove(audioRenderer: meter) }
+        meteredTrack = nil
+        meter = nil
+        agentSpeaking = false
+    }
+
+    /// Audio setup for a call.
+    ///
+    /// Apple's Voice Processing I/O is turned off: on the Mac it builds its own mic+speaker device, which pulls
+    /// Bluetooth headphones into their low-quality call profile and ducks other audio. LiveKit then uses WebRTC's
+    /// software echo cancellation, noise suppression and gain control instead.
+    ///
+    /// Without it, LiveKit's audio engine follows the Mac's default input and output, so for the length of the call
+    /// the default input is set to the mic picked in Fo (Automatic: the built-in mic rather than a Bluetooth headset
+    /// mic). The previous default comes back when the call ends. Runs off the main thread so the window never hangs.
+    static func applyMicrophone() {
+        guard let wanted = Microphones.shared.resolved else { return }
+        let id = wanted.id
+        Task.detached(priority: .userInitiated) { await AudioRouting.shared.route(to: id) }
+    }
+
+    static func prepareAudio() async {
+        guard let wanted = Microphones.shared.resolved else { return }
+        let id = wanted.id
+        await Task.detached(priority: .userInitiated) {
+            let manager = AudioManager.shared
+            if manager.isPlatformVoiceProcessingAllowed { try? manager.setPlatformVoiceProcessingAllowed(false) }
+            manager.duckingLevel = .min
+            await AudioRouting.shared.route(to: id)
+        }.value
+    }
+
+    /// Puts the Mac's own default input back after a call.
+    static func restoreAudio() {
+        Task.detached(priority: .userInitiated) { await AudioRouting.shared.restore() }
+    }
+
+    /// "Listening", "Fo is speaking", … shared by the full call screen and the call bar.
+    static func status(_ session: Session, call: VoiceCall) -> String {
+        if call.muted { return "Muted" }
+        // If Fo ever publishes LiveKit's agent state, use it.
+        switch session.agent.agentState {
+        case .listening: return "Listening"
+        case .thinking: return "Thinking…"
+        case .speaking: return "Fo is speaking"
+        default: break
+        }
+        guard call.agentJoined else { return "Waiting for Fo…" }
+        return call.agentSpeaking ? "Fo is speaking" : "Listening"
+    }
+
+    /// Fo is talking, by either signal.
+    static func speaking(_ session: Session, call: VoiceCall) -> Bool {
+        call.agentSpeaking || session.agent.agentState == .speaking
     }
 
     private static func microphoneAllowed() async -> Bool {
@@ -154,8 +267,23 @@ struct VoiceCallView: View {
                 }
             }
         }
+        .overlay(alignment: .topLeading) {
+            if call.phase == .live || call.phase == .preparing {
+                Button { call.minimized = true } label: {
+                    Image(systemName: "chevron.down").font(.system(size: 14, weight: .semibold))
+                        .frame(width: 36, height: 36).background(FoColors.field, in: Circle()).contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(FoColors.text)
+                .padding(.top, 18).padding(.leading, 18)
+                .help("Minimize call (Esc). The call keeps going while you use the app.")
+                .accessibilityLabel("Minimize call")
+            }
+        }
         .foregroundStyle(FoColors.text)
-        .onExitCommand { if call.phase != .live { call.dismiss() } }
+        .onExitCommand {
+            if call.phase == .live || call.phase == .preparing { call.minimized = true } else { call.dismiss() }
+        }
     }
 
     private func pill(_ title: String, filled: Bool, action: @escaping () -> Void) -> some View {
@@ -183,10 +311,10 @@ private struct LiveVoiceView: View {
         VStack(spacing: 0) {
             Spacer(minLength: 40)
             ZStack {
-                Pulse(active: state == .speaking)
+                Pulse(active: VoiceCall.speaking(session, call: call))
                 FoAvatar(size: 132)
-                    .scaleEffect(state == .speaking ? 1.04 : 1)
-                    .animation(.easeInOut(duration: 0.35), value: state)
+                    .scaleEffect(VoiceCall.speaking(session, call: call) ? 1.04 : 1)
+                    .animation(.easeInOut(duration: 0.35), value: VoiceCall.speaking(session, call: call))
             }
             .frame(width: 240, height: 240)
             Text(status)
@@ -205,21 +333,9 @@ private struct LiveVoiceView: View {
             controls.padding(.bottom, 32)
         }
         .padding(.horizontal, 24)
-        .onChange(of: session.isConnected) { _, connected in
-            if !connected { call.remoteEnded(store: store) }
-        }
-        .onChange(of: Microphones.shared.choice) { _, _ in VoiceCall.applyMicrophone() }
     }
 
-    private var status: String {
-        if call.muted { return "Muted" }
-        switch state {
-        case .listening: return "Listening"
-        case .thinking: return "Thinking…"
-        case .speaking: return "Fo is speaking"
-        case .initializing, .idle, .none: return session.agent.isPending ? "Waiting for Fo…" : "Connected"
-        }
-    }
+    private var status: String { VoiceCall.status(session, call: call) }
 
     /// The last few lines, newest at the bottom. Fo's words are bright; yours are muted.
     private var captions: some View {
@@ -312,5 +428,169 @@ private struct Pulse: View {
             }
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// Remembers the Mac's default input while a call borrows it, and puts it back afterwards (also on quit).
+actor AudioRouting {
+    static let shared = AudioRouting()
+    private var original: AudioDeviceID?
+    private var applied: AudioDeviceID?
+    private var observer: (any NSObjectProtocol)?
+
+    func route(to id: AudioDeviceID) {
+        guard let current = Microphones.systemDefaultInput, current != id else { return }
+        if original == nil { original = current }
+        if Microphones.setSystemDefaultInput(id) { applied = id }
+        if observer == nil {
+            observer = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                                              object: nil, queue: nil) { _ in AudioRouting.restoreNow() }
+        }
+    }
+
+    /// Puts the previous default input back, unless it was a Bluetooth headset mic: making that the default again
+    /// lets the next thing that listens to the default input flip the headphones into call quality (seen on a
+    /// WH-1000XM6), so the built-in mic stays the default instead. Waits for the audio engine to finish stopping.
+    func restore() async {
+        let original = self.original, applied = self.applied
+        self.original = nil
+        self.applied = nil
+        // Leave it alone if someone changed the default input during the call.
+        guard let original, let applied, Microphones.systemDefaultInput == applied,
+              !Microphones.isBluetooth(original) else { return }
+        try? await Task.sleep(for: .seconds(1.5))
+        guard Microphones.systemDefaultInput == applied else { return }
+        Microphones.setSystemDefaultInput(original)
+    }
+
+    /// Synchronous variant for app termination.
+    nonisolated static func restoreNow() {
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached { await AudioRouting.shared.restore(); semaphore.signal() }
+        _ = semaphore.wait(timeout: .now() + 1)
+    }
+}
+
+/// Keeps an eye on a live call wherever it's shown: ends it when the room drops, and follows mic changes.
+struct CallWatcher: View {
+    let call: VoiceCall
+    let store: ChatStore
+    @ObservedObject var session: Session
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0)
+            .onChange(of: session.isConnected) { _, connected in
+                if !connected { call.remoteEnded(store: store) }
+            }
+            .onChange(of: Microphones.shared.choice) { _, _ in VoiceCall.applyMicrophone() }
+            .accessibilityHidden(true)
+    }
+}
+
+/// The minimized call: a pill at the top of the window while you use the rest of the app. Click it to go back.
+struct CallBar: View {
+    let call: VoiceCall
+    let store: ChatStore
+    @ObservedObject var session: Session
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button { call.minimized = false } label: {
+                HStack(spacing: 10) {
+                    ZStack(alignment: .bottomTrailing) {
+                        FoAvatar(size: 28)
+                            .scaleEffect(VoiceCall.speaking(session, call: call) ? 1.08 : 1)
+                            .animation(.easeInOut(duration: 0.35), value: VoiceCall.speaking(session, call: call))
+                        Circle().fill(Color.green).frame(width: 8, height: 8)
+                            .overlay(Circle().stroke(FoColors.field, lineWidth: 2))
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Call with Fo").font(.inter(13, .semibold))
+                        Text(VoiceCall.status(session, call: call)).font(.inter(12)).foregroundStyle(FoColors.muted)
+                            .contentTransition(.opacity)
+                    }
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Show call")
+            .accessibilityLabel("Show call with Fo, \(VoiceCall.status(session, call: call))")
+            small(call.muted ? "mic.slash.fill" : "mic.fill", label: call.muted ? "Unmute" : "Mute",
+                  fill: call.muted ? FoColors.text : FoColors.canvas.opacity(0.6), tint: call.muted ? FoColors.canvas : FoColors.text) {
+                call.toggleMute()
+            }
+            Menu { MicrophoneMenuItems() } label: {
+                Image(systemName: "chevron.up").font(.system(size: 11, weight: .semibold))
+                    .frame(width: 32, height: 32).background(FoColors.canvas.opacity(0.6), in: Circle()).contentShape(Circle())
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .foregroundStyle(FoColors.text)
+            .help("Choose microphone").accessibilityLabel("Microphone")
+            Button { call.hangUp(store: store) } label: {
+                Label("End", systemImage: "phone.down.fill").font(.inter(13, .semibold)).foregroundStyle(.white)
+                    .padding(.horizontal, 14).frame(height: 32)
+                    .background(Color(red: 0.86, green: 0.2, blue: 0.2), in: Capsule()).contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("End call").accessibilityLabel("End call")
+        }
+        .padding(.leading, 8).padding(.trailing, 8)
+        .frame(height: 48)
+        .frame(maxWidth: 460)
+        .background(hovering ? FoColors.line : FoColors.field, in: Capsule())
+        .overlay(Capsule().strokeBorder(FoColors.line, lineWidth: 1))
+        .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+        .onHover { hovering = $0 }
+        .foregroundStyle(FoColors.text)
+    }
+
+    private func small(_ symbol: String, label: String, fill: Color, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 13, weight: .medium)).foregroundStyle(tint)
+                .frame(width: 32, height: 32).background(fill, in: Circle()).contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(label).accessibilityLabel(label)
+    }
+}
+
+/// App-wide view of the call, for the menu bar: whether one is on, and how to show or end it.
+@MainActor
+@Observable
+final class CallStatus {
+    static let shared = CallStatus()
+    var active = false
+    var show: (() -> Void)?
+    var end: (() -> Void)?
+}
+
+/// How loud Fo's incoming audio is, 0…1 (−60 dB…0 dB), measured from the decoded frames of its track.
+final class AgentLevelMeter: NSObject, AudioRenderer, @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Float = 0
+    private var updated = Date.distantPast
+
+    /// Falls to zero if no audio has arrived lately.
+    var level: Float { lock.withLock { Date.now.timeIntervalSince(updated) < 0.3 ? value : 0 } }
+
+    func render(pcmBuffer: AVAudioPCMBuffer) {
+        let frames = Int(pcmBuffer.frameLength)
+        guard frames > 0 else { return }
+        var sum: Float = 0
+        if let data = pcmBuffer.floatChannelData {
+            let samples = data[0]
+            for i in 0..<frames { sum += samples[i] * samples[i] }
+        } else if let data = pcmBuffer.int16ChannelData {
+            let samples = data[0]
+            for i in 0..<frames { let v = Float(samples[i]) / 32768; sum += v * v }
+        } else {
+            return
+        }
+        let rms = (sum / Float(frames)).squareRoot()
+        let db = 20 * log10(max(rms, 1e-6))
+        let normalized = min(max((db + 60) / 60, 0), 1)
+        lock.withLock { value = normalized; updated = .now }
     }
 }

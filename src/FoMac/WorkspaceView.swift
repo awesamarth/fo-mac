@@ -71,6 +71,8 @@ struct WorkspaceView: View {
                 return true
             }
             HoldToTalk.shared.end = { dictation.stop() }
+            CallStatus.shared.show = { voice.minimized = false }
+            CallStatus.shared.end = { voice.hangUp(store: store) }
             Notifier.shared.start(store: store, account: account) { id in
                 store.select(id)
                 page = .chat
@@ -85,9 +87,14 @@ struct WorkspaceView: View {
         }
         .onChange(of: store.selectedID) { _, id in
             dictation.cancel()
+            if voice.active { voice.minimized = true }
             if id != nil { page = .chat }
         }
-        .onChange(of: page) { _, _ in dictation.cancel() }
+        .onChange(of: page) { _, _ in
+            dictation.cancel()
+            // Going somewhere else mid-call keeps the call running, minimized to the call bar.
+            if voice.active { voice.minimized = true }
+        }
         .sheet(isPresented: $store.searchPresented) { HistorySheet(store: store) }
         .sheet(isPresented: $feedback) { if let account { FeedbackSheet(account: account) } }
         // Fo web shows confirmations and errors as toasts, not dialogs.
@@ -179,12 +186,23 @@ struct WorkspaceView: View {
             }
             header
 
-            if voice.active {
+            if voice.active && !voice.minimized {
                 VoiceCallView(call: voice, store: store)
                     .transition(.opacity)
             }
+            if let session = voice.session {
+                CallWatcher(call: voice, store: store, session: session)
+                if voice.minimized {
+                    // Sits at the very top, below the window's title-bar strip, over the page.
+                    CallBar(call: voice, store: store, session: session)
+                        .padding(.top, 10)
+                        .padding(.horizontal, 120)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
         }
         .animation(.easeOut(duration: 0.2), value: voice.active)
+        .animation(.easeOut(duration: 0.2), value: voice.minimized)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(FoColors.canvas)
     }
@@ -484,6 +502,7 @@ struct WorkspaceView: View {
 
     private func startVoice() {
         dictation.cancel()
+        if voice.active { voice.minimized = false; return }
         voice.start(with: store)
     }
 

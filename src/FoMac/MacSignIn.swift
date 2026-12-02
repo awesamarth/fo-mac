@@ -13,7 +13,7 @@ final class MacSignIn: NSObject, ASWebAuthenticationPresentationContextProviding
     private var generation = UUID()
     private let auth = NativeAuthClient()
     private let credentials = MacSignIn.sessionStore()
-    private let log = Logger(subsystem: "local.fo-mac.workspace", category: "SignIn")
+    private let log = Logger(subsystem: "local.fo-mac.app", category: "SignIn")
 
     private(set) var workspace: ChatStore?
     private(set) var accountStore: AccountStore?

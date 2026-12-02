@@ -133,9 +133,6 @@ private struct QuickComposeView: View {
     let cancel: () -> Void
     @State private var text = ""
     @FocusState private var focused: Bool
-    #if DEBUG
-    @State private var demoObserver: NSObjectProtocol?
-    #endif
 
     var body: some View {
         HStack(spacing: 12) {
@@ -153,27 +150,6 @@ private struct QuickComposeView: View {
         .frame(width: 640, height: 74)
         .background(FoColors.field, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(FoColors.line, lineWidth: 1))
-        .onAppear {
-            focused = true
-            #if DEBUG
-            // Demo recordings only (debug builds): `local.fo-mac.demo.type` types its text here one key at a time,
-            // like a person, then presses Return. The panel, field and send path are the real ones.
-            demoObserver = DistributedNotificationCenter.default().addObserver(
-                forName: Notification.Name("local.fo-mac.demo.type"), object: nil, queue: .main) { note in
-                guard let message = note.object as? String else { return }
-                Task { @MainActor in
-                    for character in message {
-                        text.append(character)
-                        try? await Task.sleep(for: .milliseconds(Int.random(in: 45...95)))
-                    }
-                    try? await Task.sleep(for: .milliseconds(450))
-                    submit(text)
-                }
-            }
-            #endif
-        }
-        #if DEBUG
-        .onDisappear { if let demoObserver { DistributedNotificationCenter.default().removeObserver(demoObserver) } }
-        #endif
+        .onAppear { focused = true }
     }
 }

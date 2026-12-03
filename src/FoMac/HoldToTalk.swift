@@ -55,7 +55,7 @@ struct HoldKey: Codable, Equatable {
     }
 }
 
-/// Watches key events inside Fo Mac (never system-wide) and runs dictation while the hold key is down.
+/// Watches key events inside the app (never system-wide) and runs dictation while the hold key is down.
 @MainActor
 final class HoldToTalk {
     static let shared = HoldToTalk()

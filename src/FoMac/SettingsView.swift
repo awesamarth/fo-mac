@@ -832,7 +832,7 @@ struct ConnectionSettings: View {
         .sheet(item: $keyInfo) { item in
             VStack(alignment: .leading, spacing: 14) {
                 Text("Connect \(item.name)").font(.inter(17, .semibold))
-                Text("\(item.name) connects with a key instead of a sign-in. Fo Mac can't save connection keys yet; ask Fo in a chat to connect it, and Fo will walk you through it.")
+                Text("\(item.name) connects with a key instead of a sign-in. This app can't save connection keys yet; ask Fo in a chat to connect it, and Fo will walk you through it.")
                     .font(.inter(14)).foregroundStyle(FoColors.muted).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Spacer()

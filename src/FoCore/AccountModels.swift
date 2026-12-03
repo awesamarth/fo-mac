@@ -112,7 +112,7 @@ public struct PlanInfo: Equatable, Sendable {
         features = json["features"]?.array.compactMap(\.string) ?? []
     }
 
-    /// Android `vf9.a`.
+    /// The plan's display name, as Fo's apps show it.
     public var name: String {
         switch tier {
         case "micro": "Fo mini"

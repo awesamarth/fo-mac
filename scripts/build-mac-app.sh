@@ -10,7 +10,7 @@ mkdir -p build
 stage=$(mktemp -d "build/.bundle.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
-app="$stage/Fo Mac.app"
+app="$stage/Fo.app"
 mkdir -p "$app/Contents/MacOS"
 install -m 755 "$bin_dir/FoMac" "$app/Contents/MacOS/FoMac"
 install -m 644 src/Info.plist "$app/Contents/Info.plist"
@@ -41,7 +41,7 @@ for bundle in "$bin_dir"/*.bundle; do
 done
 # A stable local identity keeps the Keychain designated requirement the same across rebuilds.
 # Without it (another Mac), fall back to ad-hoc signing; Keychain will then ask after each rebuild.
-identity="Fo Mac Local Signing"
+identity="${FO_SIGNING_IDENTITY:-Fo Local Signing}"
 if security find-identity -p codesigning | grep -q "\"$identity\""; then signer="$identity"; else signer="-"; fi
 # Sign nested code first; the app's seal then covers it.
 for framework in "$app"/Contents/Frameworks/*.framework; do
@@ -49,6 +49,6 @@ for framework in "$app"/Contents/Frameworks/*.framework; do
 done
 codesign --force --sign "$signer" "$app"
 codesign --verify --strict "$app"
-rm -rf "build/Fo Mac.app"
-mv "$app" "build/Fo Mac.app"
-printf 'Built %s/build/Fo Mac.app\n' "$PWD"
+rm -rf "build/Fo.app" "build/Fo Mac.app"
+mv "$app" "build/Fo.app"
+printf 'Built %s/build/Fo.app\n' "$PWD"

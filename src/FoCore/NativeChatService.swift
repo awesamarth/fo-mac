@@ -206,8 +206,11 @@ public struct NativeChatService: ChatService {
         "/v1/sessions/\(try Self.segment(id))\(suffix)"
     }
 
-    /// Development probe: an authenticated GET returning the raw body and status. Never used by app features.
+    #if DEBUG
+    /// Development probe (debug builds only): an authenticated request to one of Wajo's own API hosts, returning
+    /// the raw body and status. Never used by app features, and never sends the session to any other host.
     public func debugRequest(_ method: String, host: String, path rawPath: String) async -> (Int, Data) {
+        guard ["agent.api.wajo.ai", "user.api.wajo.ai"].contains(host.lowercased()) else { return (0, Data()) }
         var path = rawPath
         if path.contains("{fo}"), let agent = try? await agentID() { path = path.replacingOccurrences(of: "{fo}", with: agent) }
         if path.contains("{me}"), let tag = try? await get(.user, "/v1/users/me/profile")["foTag"]?.string,
@@ -219,6 +222,7 @@ public struct NativeChatService: ChatService {
               let (data, response) = try? await session.data(for: request) else { return (0, Data()) }
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
     }
+    #endif
 
     /// Account details live on Wajo's user service (Android `getUserProfile` / `getMyPlan`).
     public func account() async throws -> AccountSummary? {

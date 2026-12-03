@@ -46,7 +46,7 @@ final class VoiceCall {
         self.store = store
         Task {
             guard await Self.microphoneAllowed() else {
-                fail("Fo Mac needs the microphone. Allow it in System Settings › Privacy & Security › Microphone.", ticket)
+                fail("Fo needs the microphone. Allow it in System Settings › Privacy & Security › Microphone.", ticket)
                 return
             }
             do {

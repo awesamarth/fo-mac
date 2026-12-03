@@ -90,7 +90,7 @@ final class QuickCompose {
             let frame = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.maxY - frame.height * 0.28))
         }
-        // Like Spotlight: the panel takes the keyboard without activating Fo Mac, so it works over any app and
+        // Like Spotlight: the panel takes the keyboard without activating Fo, so it works over any app and
         // doesn't depend on macOS agreeing to switch apps.
         panel.makeKeyAndOrderFront(nil)
     }

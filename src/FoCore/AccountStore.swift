@@ -60,7 +60,7 @@ public final class AccountStore {
 
     // MARK: Refresh
 
-    /// Profile, plan, and home. Runs on launch, ⌘R, and whenever Fo Mac becomes active.
+    /// Profile, plan, and home. Runs on launch, ⌘R, and whenever Fo becomes active.
     public func refresh() async {
         async let profileJSON = try? api.get(.user, "/v1/users/me/profile")
         async let planJSON = try? api.get(.user, "/v1/users/me/plan")
@@ -96,7 +96,7 @@ public final class AccountStore {
         if steps[.emailFo] != true { Task { await detectEmailToFo() } }
     }
 
-    /// Wajo marks mail you sent Fo as `system:inbound_email` events (Android `gq1`). Checked once, then remembered.
+    /// Wajo marks mail you sent Fo as `system:inbound_email` events. Checked once, then remembered.
     private func detectEmailToFo() async {
         let ids = activity.compactMap(\.sessionID).prefix(12)
         let found = await withTaskGroup(of: Bool.self) { group in

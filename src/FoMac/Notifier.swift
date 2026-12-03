@@ -7,7 +7,7 @@ import UserNotifications
 ///
 /// - Replies to messages sent from this Mac come straight from the run (with the reply text).
 /// - Everything else (scheduled tasks, Fo reaching out, other devices, "needs you" items) comes from the same
-///   home data Fo web uses, checked every 30 seconds while Fo Mac isn't the active app.
+///   home data Fo web uses, checked every 30 seconds while Fo isn't the active app.
 @MainActor
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
@@ -114,9 +114,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Notification Center doesn't look inside the app bundle for a custom sound; it finds them in
-    /// ~/Library/Sounds (shown by its log: a bundled name falls back to the default Tri-Tone). So Fo Mac keeps a
+    /// ~/Library/Sounds (shown by its log: a bundled name falls back to the default Tri-Tone). So the app keeps a
     /// copy of its chime there.
-    private static let chimeName = "Fo Mac Chime.wav"
+    private static let chimeName = "Fo Chime.wav"
     private static var chimeSound: UNNotificationSound {
         installChime() ? UNNotificationSound(named: UNNotificationSoundName(chimeName)) : .default
     }
@@ -159,7 +159,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// While Fo Mac is in front, the chat itself shows what happened.
+    /// While Fo is in front, the chat itself shows what happened.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         notification.request.content.userInfo["debugSound"] != nil ? [.banner, .sound] : []
@@ -169,7 +169,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// Debug only: `--test-notification-sound <name>` posts one notification using that sound name.
     func postSoundTest(_ name: String) {
         let content = UNMutableNotificationContent()
-        content.title = "Fo Mac sound test"
+        content.title = "Fo sound test"
         content.body = name
         content.sound = UNNotificationSound(named: UNNotificationSoundName(name))
         content.userInfo = ["debugSound": name]

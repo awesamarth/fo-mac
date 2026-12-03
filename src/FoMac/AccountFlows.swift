@@ -4,7 +4,7 @@ import FoCore
 import SwiftUI
 import WebKit
 
-// Flows that Fo web runs on its own pages, done inside Fo Mac instead of opening the browser.
+// Flows that Fo web runs on its own pages, done inside the app instead of opening the browser.
 
 extension Notification.Name {
     /// Posted after the account is deleted, so the app signs out.
@@ -18,7 +18,7 @@ extension Notification.Name {
 
 // MARK: In-app web sheet
 
-/// A visible web page inside Fo Mac (provider sign-in for a connection, a bank's card check). It closes itself
+/// A visible web page inside the app (provider sign-in for a connection, a bank's card check). It closes itself
 /// when the page lands on `callbackScheme`, handing that URL back.
 struct WebSheet: View {
     let title: String
@@ -222,7 +222,7 @@ struct CardEntrySheet: View {
             if let redirect = next?["redirect_to_url"] as? [String: Any], let link = (redirect["url"] as? String).flatMap(URL.init) {
                 bankCheck = link
             } else {
-                error = "Your bank needs a check Fo Mac can't show. Try another card."
+                error = "Your bank needs a check this app can't show. Try another card."
             }
         default:
             let last = (intent["last_setup_error"] as? [String: Any])?["message"] as? String

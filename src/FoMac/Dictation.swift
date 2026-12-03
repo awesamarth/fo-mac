@@ -47,7 +47,7 @@ final class Dictation {
         interim = ""
         Task {
             guard await Self.microphoneAllowed() else {
-                return fail("Fo Mac needs the microphone. Allow it in System Settings › Privacy & Security › Microphone.", ticket)
+                return fail("Fo needs the microphone. Allow it in System Settings › Privacy & Security › Microphone.", ticket)
             }
             do {
                 let token = try await account.mintDictationToken()
@@ -154,7 +154,7 @@ final class DictationStream: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
 
     private let session = AVCaptureSession()
     private let output = AVCaptureAudioDataOutput()
-    private let queue = DispatchQueue(label: "local.fo-mac.dictation.audio")
+    private let queue = DispatchQueue(label: "io.github.awesamarth.fo.dictation.audio")
     private let socket: URLSessionWebSocketTask
     private let onEvent: @Sendable (Event) -> Void
     private let deviceUID: String?
@@ -162,7 +162,7 @@ final class DictationStream: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
     private var sending = true
     private var closed = false
     private var sentBytes = 0
-    private static let log = Logger(subsystem: "local.fo-mac.app", category: "dictation")
+    private static let log = Logger(subsystem: "io.github.awesamarth.fo", category: "dictation")
 
     init(token: String, language: String, deviceUID: String?, onEvent: @escaping @Sendable (Event) -> Void) throws {
         self.onEvent = onEvent

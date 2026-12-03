@@ -13,7 +13,7 @@ final class MacSignIn: NSObject, ASWebAuthenticationPresentationContextProviding
     private var generation = UUID()
     private let auth = NativeAuthClient()
     private let credentials = MacSignIn.sessionStore()
-    private let log = Logger(subsystem: "local.fo-mac.app", category: "SignIn")
+    private let log = Logger(subsystem: "io.github.awesamarth.fo", category: "SignIn")
 
     private(set) var workspace: ChatStore?
     private(set) var accountStore: AccountStore?
@@ -102,10 +102,18 @@ final class MacSignIn: NSObject, ASWebAuthenticationPresentationContextProviding
     }
 
     private static func sessionStore() -> NativeSessionStore {
-        let keychain = "local.fo-mac.workspace.native"
+        let keychain = "io.github.awesamarth.fo.session"
         #if DEBUG
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return NativeSessionStore(file: support.appendingPathComponent("Fo Mac/native-session.json"),
+        let folder = support.appendingPathComponent("Fo", isDirectory: true)
+        // The app used to be called "Fo Mac"; bring an existing debug session across once.
+        let old = support.appendingPathComponent("Fo Mac/native-session.json")
+        let file = folder.appendingPathComponent("native-session.json")
+        if !FileManager.default.fileExists(atPath: file.path), FileManager.default.fileExists(atPath: old.path) {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? FileManager.default.moveItem(at: old, to: file)
+        }
+        return NativeSessionStore(file: file,
                                   migratingKeychainService: keychain)
         #else
         return NativeSessionStore(keychainService: keychain)

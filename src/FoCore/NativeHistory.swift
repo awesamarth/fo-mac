@@ -68,7 +68,7 @@ enum NativeHistory {
         let artifactRunIds: [String: String]?
     }
 
-    /// User-role events the system injects for Fo (Android `kl1`); they're context for Fo, not your messages.
+    /// User-role events the system injects for Fo (as Fo's apps hide them); they're context for Fo, not your messages.
     private static let injectedPrefixes = [
         "[Scheduled action firing now]", "[Recurring scheduled run]", "[CONNECTED: ", "[ESCALATION ",
         "The outbound phone call you placed", "[MESSAGE FROM ANOTHER FO]",
@@ -79,7 +79,7 @@ enum NativeHistory {
         "(system) I've connected my payment card",
     ]
 
-    /// Removes the note Wajo appends to a message that carried attachments (Android `qi1.a`).
+    /// Removes the note Wajo appends to a message that carried attachments.
     static func visibleUserText(_ text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if injectedPrefixes.contains(where: { trimmed.hasPrefix($0) }) { return nil }
@@ -216,7 +216,7 @@ enum NativeHistory {
                 turns: turns,
                 hasAudio: payload["audio_gcs_path"]?.nonEmpty != nil))
         case "html_document":
-            // Android `uf6.U`: the hero image (else any non-illustration slot image, else a generated one) is the cover.
+            // The hero image (else any non-illustration slot image, else a generated one) is the cover.
             let images = payload["images"]?.array ?? []
             let slotted = images.filter { $0["slot"]?.nonEmpty != nil }
             let covers = slotted.filter { $0["kind"]?.string != "illustration" }
@@ -228,7 +228,7 @@ enum NativeHistory {
                                       coverArtifactID: cover?["artifact_id"]?.nonEmpty, expiresAt: expires))
         case "generated_image", "browser_screenshot", "browser_download", "generated_document",
              "assistant_hand_back", "voice_memo":
-            // Android `pi1.a`: the file-like kinds. Others (dashboards, purchase screenshots, diagnostics) aren't files.
+            // The file-like kinds. Others (dashboards, purchase screenshots, diagnostics) aren't files.
             let type = payload["content_type"]?.nonEmpty
             let ext = type.flatMap { $0.split(separator: "/").last.map(String.init)?.split(separator: ";").first.map(String.init) }
             let fallback = artifact.kind == "voice_memo" ? "Voice memo" : artifact.kind == "browser_screenshot" ? "Screenshot" : "Image"

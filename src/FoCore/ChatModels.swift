@@ -34,6 +34,8 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public enum Card: Equatable, Sendable {
         case call(CallRecord)
         case file(FileArtifact)
+        /// A page Fo published (Fo web's document card), opened at wajo.ai/d/<id>.
+        case page(PageArtifact)
         /// A small status chip in the transcript, like Fo web's "x.com login saved" or "Code entered".
         case notice(Notice)
     }
@@ -79,6 +81,24 @@ public struct CallRecord: Equatable, Sendable {
     }
 }
 
+public struct PageArtifact: Equatable, Sendable {
+    public let artifactID: String
+    public let title: String
+    public let lead: String?
+    /// The cover image's own artifact, for the thumbnail.
+    public let coverArtifactID: String?
+    public let expiresAt: Date?
+
+    public init(artifactID: String, title: String, lead: String?, coverArtifactID: String?, expiresAt: Date?) {
+        self.artifactID = artifactID; self.title = title; self.lead = lead
+        self.coverArtifactID = coverArtifactID; self.expiresAt = expiresAt
+    }
+
+    /// Fo web's "Open" link.
+    public var url: URL { URL(string: "https://wajo.ai/d/\(artifactID)")! }
+    public var expired: Bool { expiresAt.map { $0 <= Date() } ?? false }
+}
+
 public struct FileArtifact: Equatable, Sendable {
     public let artifactID: String
     public let filename: String
@@ -89,9 +109,22 @@ public struct FileArtifact: Equatable, Sendable {
         self.artifactID = artifactID; self.filename = filename; self.contentType = contentType; self.byteSize = byteSize
     }
 
-    /// Fo web's label: the MIME subtype in capitals, e.g. "PLAIN" for text/plain.
+    private var mime: String { contentType?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? "" }
+    /// Fo web shows these inline (SVG stays a file card).
+    public var isImage: Bool { mime.hasPrefix("image/") && !mime.contains("svg") }
+    public var isAudio: Bool { mime.hasPrefix("audio/") }
+    public var isVideo: Bool { mime.hasPrefix("video/") }
+
+    private static let officeLabels = [
+        "vnd.openxmlformats-officedocument.wordprocessingml.document": "DOCX",
+        "vnd.openxmlformats-officedocument.spreadsheetml.sheet": "XLSX",
+        "vnd.openxmlformats-officedocument.presentationml.presentation": "PPTX",
+    ]
+
+    /// Fo web's label: the MIME subtype in capitals, e.g. "PLAIN" for text/plain, "DOCX" for Word.
     public var kindLabel: String {
         let subtype = contentType?.split(separator: "/").last.map(String.init)?.split(separator: ";").first.map(String.init)
+        if let subtype, let office = Self.officeLabels[subtype] { return office }
         if let subtype, !subtype.isEmpty { return subtype.uppercased() }
         let ext = (filename as NSString).pathExtension
         return ext.isEmpty ? "FILE" : ext.uppercased()

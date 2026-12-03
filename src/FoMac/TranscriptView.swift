@@ -202,6 +202,7 @@ private struct MessageBubble: View {
                 switch card {
                 case .call(let call): CallCardView(call: call, link: link)
                 case .file(let file): FileCardView(file: file, link: link)
+                case .page(let page): PageCardView(page: page, link: link)
                 case .notice(let notice): NoticeChip(notice: notice, sending: message.delivery == .sending)
                 }
                 Spacer(minLength: 0)

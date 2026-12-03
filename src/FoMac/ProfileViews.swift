@@ -366,7 +366,7 @@ struct FoPanel: View {
                     }
                     ForEach(account.madeByFo) { item in
                         HStack(spacing: 10) {
-                            Image(systemName: item.title == "Outbound Call" ? "phone.arrow.up.right" : "doc.text")
+                            Image(systemName: item.title == "Outbound Call" ? "phone.arrow.up.right" : item.detail == "Page" ? "doc.richtext" : "doc.text")
                                 .font(.system(size: 13)).frame(width: 32, height: 32)
                                 .background(FoColors.field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             VStack(alignment: .leading, spacing: 1) {
@@ -378,6 +378,8 @@ struct FoPanel: View {
                             Spacer()
                         }
                         .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                        .onTapGesture { if case .page(let page) = item.card { NSWorkspace.shared.open(page.url) } }
                     }
                 }
             }

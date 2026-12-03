@@ -199,7 +199,7 @@ enum NativeHistory {
     private static func card(for artifact: Artifacts.Artifact, id: String, names: [String: String]) -> ChatMessage.Card? {
         guard let payload = artifact.payload else { return nil }
         switch artifact.kind {
-        case "voice_call_record":
+        case "voice_call_record", "vendor_call_record":
             let turns = payload["transcript_turns"]?.array.compactMap { turn -> CallRecord.Turn? in
                 guard let text = turn["text"]?.nonEmpty else { return nil }
                 return CallRecord.Turn(fromFo: turn["author"]?.string == "assistant", text: text)
@@ -215,14 +215,31 @@ enum NativeHistory {
                 completed: payload["status"]?.string == "completed",
                 turns: turns,
                 hasAudio: payload["audio_gcs_path"]?.nonEmpty != nil))
-        case "voice_stt_diagnostics":
-            return nil
-        default:
-            // Generated documents and other file-like artifacts.
-            guard let filename = (payload["filename"] ?? payload["title"])?.nonEmpty else { return nil }
+        case "html_document":
+            // Android `uf6.U`: the hero image (else any non-illustration slot image, else a generated one) is the cover.
+            let images = payload["images"]?.array ?? []
+            let slotted = images.filter { $0["slot"]?.nonEmpty != nil }
+            let covers = slotted.filter { $0["kind"]?.string != "illustration" }
+            let cover = covers.first { $0["kind"]?.string == "hero" } ?? covers.first
+                ?? slotted.first { $0["origin"]?.string == "generated" }
+            let expires = payload["expires_at_unix_ms"]?.number.flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0 / 1000) : nil }
+            return .page(PageArtifact(artifactID: id, title: payload["title"]?.nonEmpty ?? "Page",
+                                      lead: payload["lead"]?.nonEmpty,
+                                      coverArtifactID: cover?["artifact_id"]?.nonEmpty, expiresAt: expires))
+        case "generated_image", "browser_screenshot", "browser_download", "generated_document",
+             "assistant_hand_back", "voice_memo":
+            // Android `pi1.a`: the file-like kinds. Others (dashboards, purchase screenshots, diagnostics) aren't files.
+            let type = payload["content_type"]?.nonEmpty
+            let ext = type.flatMap { $0.split(separator: "/").last.map(String.init)?.split(separator: ";").first.map(String.init) }
+            let fallback = artifact.kind == "voice_memo" ? "Voice memo" : artifact.kind == "browser_screenshot" ? "Screenshot" : "Image"
+            guard let filename = (payload["filename"] ?? payload["name"] ?? payload["title"])?.nonEmpty
+                    ?? (type?.hasPrefix("image/") == true || type?.hasPrefix("audio/") == true
+                        ? fallback + (ext.map { ".\($0)" } ?? "") : nil) else { return nil }
             return .file(FileArtifact(artifactID: id, filename: filename,
                                       contentType: payload["content_type"]?.nonEmpty,
                                       byteSize: payload["byte_size"]?.number.map(Int.init)))
+        default:
+            return nil
         }
     }
 

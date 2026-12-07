@@ -29,6 +29,29 @@ struct ComposerView: View {
     }
 
     private var phase: ChatStore.RunPhase { store.room.phase }
+
+    /// Fo is waiting for a typed answer (not a code): Fo web asks above the composer and you reply in it.
+    private var typedQuestion: InputRequest? {
+        guard store.selectedID != nil, let request = store.room.awaitingInput, !request.isCode else { return nil }
+        return request
+    }
+
+    private func questionBanner(_ request: InputRequest) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "questionmark.circle").font(.system(size: 15)).foregroundStyle(FoColors.muted).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(request.question.isEmpty ? "Fo needs your input" : request.question)
+                    .font(.inter(15, .medium)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                Text(request.hint ?? "Reply below to continue the run.").font(.inter(13)).foregroundStyle(FoColors.muted)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(FoColors.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(FoColors.line, lineWidth: 1))
+        .accessibilityElement(children: .combine)
+    }
     private var running: Bool { phase == .waiting || phase == .responding || phase == .stopping }
 
     var body: some View {
@@ -39,6 +62,7 @@ struct ComposerView: View {
                     .foregroundStyle(FoColors.muted)
                     .padding(.leading, 20)
             }
+            if let question = typedQuestion { questionBanner(question) }
             VStack(alignment: .leading, spacing: 6) {
                 if !store.draft.files.isEmpty { attachments }
                 HStack(alignment: .bottom, spacing: 2) {
@@ -88,7 +112,7 @@ struct ComposerView: View {
     private var editor: some View {
         ZStack(alignment: .topLeading) {
             if store.draft.text.isEmpty {
-                Text("Ask Fo anything...")
+                Text(typedQuestion == nil ? "Ask Fo anything..." : "Type your answer...")
                     .font(.inter(16))
                     .foregroundStyle(FoColors.muted)
                     .padding(.leading, 5)
@@ -104,7 +128,9 @@ struct ComposerView: View {
                 // New chat (and opening the composer) puts the cursor straight in the box, like Fo web.
                 .onAppear { Task { @MainActor in editing = true } }
                 .onChange(of: store.composerFocusRequest) { _, _ in Task { @MainActor in editing = true } }
+                .onChange(of: typedQuestion?.toolCallID) { _, id in if id != nil { Task { @MainActor in editing = true } } }
                 .accessibilityLabel("Message")
+                .background(FileDropPassthrough())
                 .onKeyPress(.return, phases: .down) { press in
                     if press.modifiers.contains(.shift) || press.modifiers.contains(.option)
                         || (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true { return .ignored }
@@ -159,8 +185,11 @@ struct ComposerView: View {
             } else if running {
                 circleButton("stop.fill", label: "Stop response", filled: true) { Task { await store.stop() } }
                     .disabled(phase == .stopping)
-            } else if store.canSend {
+            } else if store.draft.canSend {
+                // Keep Send in place while it's briefly unavailable, so the text box never changes width under your text.
                 circleButton("arrow.up", label: "Send message", filled: true) { store.send() }
+                    .disabled(!store.canSend)
+                    .opacity(store.canSend ? 1 : 0.4)
             } else if onVoice == nil && onDictate == nil {
                 Color.clear.frame(width: 40, height: 40)
             }
@@ -211,5 +240,49 @@ struct ComposerView: View {
         if let reason = store.sendBlockedReason { return reason }
         if let error = store.workspaceError, store.selectedID == nil { return error }
         return nil
+    }
+}
+
+/// The text box underneath SwiftUI's TextEditor accepts dropped files itself (it would paste the file's path), so
+/// over the text a file drag never reached the composer's drop target. This makes it take only text drags; files
+/// pass through to the composer, which attaches them.
+private struct FileDropPassthrough: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { Probe() }
+    func updateNSView(_ view: NSView, context: Context) { (view as? Probe)?.apply() }
+
+    final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            DispatchQueue.main.async { [weak self] in self?.apply() }
+        }
+
+        func apply() {
+            guard let text = textView() else { return }
+            let textOnly: [NSPasteboard.PasteboardType] = [.string]
+            if Set(text.registeredDraggedTypes) != Set(textOnly) {
+                text.unregisterDraggedTypes()
+                text.registerForDraggedTypes(textOnly)
+            }
+        }
+
+        /// The editor's text view: the one sharing this view's spot in the window.
+        private func textView() -> NSTextView? {
+            guard window != nil else { return nil }
+            let center = convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil)
+            var ancestor = superview
+            for _ in 0..<6 {
+                guard let current = ancestor else { return nil }
+                if let found = Self.find(in: current, containing: center) { return found }
+                ancestor = current.superview
+            }
+            return nil
+        }
+
+        private static func find(in view: NSView, containing point: NSPoint) -> NSTextView? {
+            if let text = view as? NSTextView, let clip = text.enclosingScrollView ?? text.superview,
+               clip.convert(clip.bounds, to: nil).contains(point) { return text }
+            for child in view.subviews { if let found = find(in: child, containing: point) { return found } }
+            return nil
+        }
     }
 }

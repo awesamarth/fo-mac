@@ -155,8 +155,10 @@ public struct MessagePage: Equatable, Sendable {
     public var older: String?
     /// Fo is waiting on an answer from you (its `wait_for_user_input` tool is still open).
     public var awaitingInput: InputRequest?
-    public init(messages: [ChatMessage], older: String? = nil, awaitingInput: InputRequest? = nil) {
-        self.messages = messages; self.older = older; self.awaitingInput = awaitingInput
+    /// Wajo says a run is still going in this chat (here, on another device, or one that took over after a steer).
+    public var runActive: Bool
+    public init(messages: [ChatMessage], older: String? = nil, awaitingInput: InputRequest? = nil, runActive: Bool = false) {
+        self.messages = messages; self.older = older; self.awaitingInput = awaitingInput; self.runActive = runActive
     }
 }
 
@@ -276,9 +278,14 @@ public protocol ChatService: Sendable {
     /// Hands an answer to Fo's waiting `wait_for_user_input` tool. Wajo replies at once; Fo's reply continues
     /// on the waiting run, not on this request.
     func answer(_ text: String, in id: String) async throws
+    /// Follows the run going on in a chat from now on (Wajo's watch stream). Only open it while a run is active:
+    /// with nothing running it stays silent.
+    func watch(in id: String) -> AsyncThrowingStream<RunEvent, Error>
 }
 
 public extension ChatService {
+    func watch(in id: String) -> AsyncThrowingStream<RunEvent, Error> { AsyncThrowingStream { $0.finish() } }
+
     func answer(_ text: String, in id: String) async throws {
         for try await event in send(Draft(text: text), to: id) where event == .finished { return }
     }

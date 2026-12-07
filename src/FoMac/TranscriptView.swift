@@ -44,7 +44,7 @@ struct TranscriptView: View {
                     MessageBubble(message: message, reserve: columnWidth * 0.2,
                                   link: { [store] id, audio in try await store.artifactURL(id, audio: audio) })
                 }
-                if let request = room.awaitingInput {
+                if let request = room.awaitingInput, request.isCode {
                     InputRequestCard(request: request, busy: room.phase.isRunning && room.phase != .waiting,
                                      submit: { store.answerInput($0) }, decline: { store.declineInput() })
                         .id(request.toolCallID)

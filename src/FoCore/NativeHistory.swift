@@ -54,6 +54,7 @@ enum NativeHistory {
             let toolResponses: [Response]?
         }
         let events: [Event]?
+        let latestRunStatus: String?
     }
 
     struct Artifacts: Decodable {
@@ -193,7 +194,9 @@ enum NativeHistory {
             guard !answered.contains(wait.request.toolCallID), Date.now.timeIntervalSince(wait.time) < 15 * 60 else { return nil }
             return wait.request
         }
-        return MessagePage(messages: rows.map(\.message), awaitingInput: awaiting)
+        let status = history.latestRunStatus?.lowercased() ?? ""
+        let active = status.contains("running") || status.contains("queued") || status.contains("pending")
+        return MessagePage(messages: rows.map(\.message), awaitingInput: awaiting, runActive: active)
     }
 
     private static func card(for artifact: Artifacts.Artifact, id: String, names: [String: String]) -> ChatMessage.Card? {

@@ -328,7 +328,12 @@ public struct NativeChatService: ChatService {
         default: throw ChatFailure.connectionLost
         }
 
-        // Android reads one JSON document per line, optionally wrapped as {"result": ...}.
+        try await readFrames(bytes, into: continuation)
+    }
+
+    /// Android reads one JSON document per line, optionally wrapped as {"result": ...}.
+    private func readFrames(_ bytes: URLSession.AsyncBytes,
+                            into continuation: AsyncThrowingStream<RunEvent, Error>.Continuation) async throws {
         var accepted = false
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -343,6 +348,28 @@ public struct NativeChatService: ChatService {
         }
         // Do not silently retry the POST when transport ends without a terminal frame.
         throw ChatFailure.connectionLost
+    }
+
+    public func watch(in id: String) -> AsyncThrowingStream<RunEvent, Error> {
+        struct Body: Encodable { let fromCursor: String }
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let request = try self.request(sessionPath(id, suffix: ":watch"), method: "POST",
+                                                   body: Self.encode(Body(fromCursor: "$")), access: await token())
+                    let (bytes, response) = try await session.bytes(for: request)
+                    defer { bytes.task.cancel() }
+                    guard let response = response as? HTTPURLResponse, (200...299).contains(response.statusCode) else {
+                        throw ChatFailure.connectionLost
+                    }
+                    try await readFrames(bytes, into: continuation)
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 
     static func decodeHistory(_ data: Data, artifacts: Data? = nil) throws -> MessagePage {

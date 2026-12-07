@@ -54,6 +54,7 @@ public final class ChatStore {
     private var answeredInputs = Set<String>()
     /// Messages sent while Fo was already replying, by outgoing message ID.
     private var steerTasks: [String: Task<Void, Never>] = [:]
+    private var watchdogs: [String: Task<Void, Never>] = [:]
     private var workspaceDraft = "draft"
 
     public init(service: any ChatService) { self.service = service }
@@ -66,7 +67,10 @@ public final class ChatStore {
     }
     public var selectedChat: Conversation? { conversations.first { $0.id == selectedID } }
     public var canSend: Bool {
-        guard draft.canSend, !creating, !room.loading, selectedID == nil || room.loaded else { return false }
+        // A background refresh of a loaded chat doesn't block sending (and doesn't flicker the Send button).
+        guard draft.canSend, !creating, selectedID == nil || room.loaded else { return false }
+        // Fo is waiting for a typed answer: only text goes to it.
+        if room.awaitingInput.map({ !$0.isCode }) == true { return draft.files.isEmpty }
         switch room.phase {
         case .idle, .failed: return true
         // Like Fo web, text can join Fo's reply in progress; files can't.
@@ -77,6 +81,9 @@ public final class ChatStore {
 
     /// Why Send is unavailable while Fo replies (Fo web's wording).
     public var sendBlockedReason: String? {
+        if selectedID != nil, room.awaitingInput.map({ !$0.isCode }) == true, !draft.files.isEmpty {
+            return "Remove the attached files first: the agent can only take a text reply while it waits."
+        }
         guard selectedID != nil, room.phase == .waiting || room.phase == .responding, !draft.files.isEmpty else { return nil }
         return "Remove the attached files first: only text can be added to a running turn."
     }
@@ -143,6 +150,14 @@ public final class ChatStore {
             rooms[id, default: Room()].awaitingInput = unanswered(page.awaitingInput)
             rooms[id, default: Room()].loaded = true
             rooms[id, default: Room()].phase = .idle
+            if page.runActive, pending[id] == nil {
+                // Fo is mid-reply (from another device, or before this app restarted): follow it, like web.
+                rooms[id, default: Room()].phase = .waiting
+                ensureWatchdog(id)
+                let follower = Task { await follow(id) }
+                pending[id] = follower
+                Task { _ = await follower.result; if pending[id] == follower { pending[id] = nil } }
+            }
         } catch {
             rooms[id, default: Room()].error = "Couldn’t load this conversation."
         }
@@ -183,6 +198,13 @@ public final class ChatStore {
 
     public func send() {
         guard canSend else { return }
+        // Fo web: while Fo waits for a typed answer, the composer's message is that answer.
+        if selectedID != nil, room.awaitingInput.map({ !$0.isCode }) == true {
+            let answer = draft.text
+            draft = .empty
+            answerInput(answer)
+            return
+        }
         let submitted = draft
         if let id = selectedID {
             draft = .empty
@@ -354,28 +376,30 @@ public final class ChatStore {
         rooms[id, default: Room()].awaitingInput = unanswered(page.awaitingInput)
     }
 
-    /// `steering`: Fo is already replying here. Wajo adds the message to that reply (its stream carries on with
-    /// Fo's updated answer) or, if the reply ended meanwhile, starts a new one on this request.
+    /// `steering`: Fo is already replying here. Wajo either adds the message to that reply (this request gets
+    /// `steered` and the reply's stream carries on), or stops that reply and starts a new one for it.
     private func start(_ draft: Draft, in id: String, steering: Bool = false) {
         let outgoing = ChatMessage(role: .user, text: draft.text, filenames: draft.files.map(\.lastPathComponent),
                                    delivery: .sending)
-        var replyID = UUID().uuidString
         rooms[id, default: Room()].messages.append(outgoing)
         rooms[id, default: Room()].loaded = true
         if !steering { rooms[id, default: Room()].phase = .sending }
         rooms[id, default: Room()].sendRevision += 1
+        ensureWatchdog(id)
 
         let task = Task {
+            var replyID = UUID().uuidString
             var accepted = false
             var finished = false
+            var superseded = false
             var ownsRun = !steering
             do {
                 for try await event in service.send(draft, to: id) {
                     try Task.checkCancellation()
                     if event == .steered {
-                        // Delivered into the reply in progress; that stream shows Fo's answer.
                         changeDelivery(outgoing.id, in: id, to: .confirmed)
-                        return
+                        if ownsRun { superseded = true }
+                        break
                     }
                     if steering, !ownsRun {
                         // Fo's earlier reply had already ended, so this request carries a new one.
@@ -385,67 +409,33 @@ public final class ChatStore {
                             if rooms[id]?.phase.isRunning != true { rooms[id, default: Room()].phase = .waiting }
                         }
                     }
-                    switch event {
-                    case .steered: break
-                    case .accepted:
+                    if event == .accepted {
                         accepted = true
                         changeDelivery(outgoing.id, in: id, to: .confirmed)
                         if rooms[id]?.phase == .sending { rooms[id, default: Room()].phase = .waiting }
-                    case .activity(let line):
-                        if messageIndex(replyID, in: id).map({ rooms[id]?.messages[$0].text.isEmpty == true }) ?? true {
-                            rooms[id, default: Room()].activity = line
-                        }
-                    case .reset:
-                        flushers[id]?.cancel()
-                        flushers[id] = nil
-                        chunks[id] = nil
-                        if let index = messageIndex(replyID, in: id) { rooms[id, default: Room()].messages[index].text = "" }
-                    case .delta(let text):
-                        rooms[id, default: Room()].activity = nil
-                        replyID = replyAfterAnswers(id: id, replyID: replyID)
-                        ensureReply(id: id, replyID: replyID)
-                        if rooms[id]?.phase != .stopping { rooms[id, default: Room()].phase = .responding }
-                        chunks[id, default: ""] += text
-                        if flushers[id] == nil {
-                            flushers[id] = Task {
-                                do { try await Task.sleep(for: .milliseconds(48)) } catch { return }
-                                flush(id: id)
-                            }
-                        }
-                    case .final(let text):
-                        rooms[id, default: Room()].activity = nil
-                        replyID = replyAfterAnswers(id: id, replyID: replyID)
-                        ensureReply(id: id, replyID: replyID)
-                        flush(id: id)
-                        if let index = messageIndex(replyID, in: id) {
-                            rooms[id, default: Room()].messages[index].text = text
-                        }
-                        if rooms[id]?.phase != .stopping { rooms[id, default: Room()].phase = .responding }
-                    case .inputRequested(let request):
-                        guard !answeredInputs.contains(request.toolCallID) else { break }
-                        flush(id: id)
-                        rooms[id, default: Room()].activity = nil
-                        rooms[id, default: Room()].awaitingInput = request
-                    case .inputSettled(let toolCallID):
-                        if rooms[id]?.awaitingInput?.toolCallID == toolCallID { rooms[id, default: Room()].awaitingInput = nil }
-                    case .finished:
-                        finished = true
-                        flush(id: id)
+                        continue
                     }
+                    apply(event, in: id, replyID: &replyID)
+                    if event == .finished { finished = true }
+                }
+                if steering, !ownsRun {
+                    // Added to the reply in progress. If nothing here is following that reply any more, follow it.
+                    if pending[id] == nil, rooms[id]?.phase.isRunning == true {
+                        pending[id] = steerTasks[outgoing.id]
+                        await follow(id)
+                        if pending[id] == steerTasks[outgoing.id] { pending[id] = nil }
+                    }
+                    return
+                }
+                if superseded {
+                    // A message sent meanwhile stopped this reply and Wajo started a new one; follow that one.
+                    flush(id: id)
+                    await follow(id)
+                    if pending[id] == sendTask(for: id, steering: steering, outgoing: outgoing.id) { pending[id] = nil }
+                    return
                 }
                 guard finished else { throw ChatFailure.connectionLost }
-                rooms[id, default: Room()].activity = nil
-                let stopped = rooms[id]?.phase == .stopping
-                if !stopped { rooms[id, default: Room()].phase = .idle }
-                let replyText = messageIndex(replyID, in: id).flatMap { rooms[id]?.messages[$0].text } ?? ""
-                // New chats are named on the server after the first reply; cards arrive with the stored history.
-                Task {
-                    await reconcile(id)
-                    await refreshList()
-                    if !stopped { onReplyFinished?(id, replyText) }
-                    try? await Task.sleep(for: .seconds(5))
-                    await refreshList()
-                }
+                completeRun(id, replyID: replyID)
             } catch {
                 if Task.isCancelled { return }
                 flush(id: id)
@@ -471,13 +461,146 @@ public final class ChatStore {
                 rooms[id, default: Room()].activity = nil
                 rooms[id, default: Room()].phase = .failed(message)
             }
-            if pending[id] == steerTasks[outgoing.id] || !steering { pending[id] = nil }
+            if pending[id] == sendTask(for: id, steering: steering, outgoing: outgoing.id) { pending[id] = nil }
         }
         if steering {
             steerTasks[outgoing.id] = task
             Task { _ = await task.result; steerTasks[outgoing.id] = nil }
         } else {
             pending[id] = task
+        }
+    }
+
+    /// The task started for a send: the room's own run, or a message sent while Fo was replying.
+    private func sendTask(for id: String, steering: Bool, outgoing: String) -> Task<Void, Never>? {
+        steering ? steerTasks[outgoing] : pending[id]
+    }
+
+    /// One frame of Fo's reply, written into the bubble `replyID`.
+    private func apply(_ event: RunEvent, in id: String, replyID: inout String) {
+        switch event {
+        case .accepted, .steered:
+            break
+        case .activity(let line):
+            if messageIndex(replyID, in: id).map({ rooms[id]?.messages[$0].text.isEmpty == true }) ?? true {
+                rooms[id, default: Room()].activity = line
+            }
+        case .reset:
+            flushers[id]?.cancel()
+            flushers[id] = nil
+            chunks[id] = nil
+            if let index = messageIndex(replyID, in: id) { rooms[id, default: Room()].messages[index].text = "" }
+        case .delta(let text):
+            rooms[id, default: Room()].activity = nil
+            replyID = replyAfterAnswers(id: id, replyID: replyID)
+            ensureReply(id: id, replyID: replyID)
+            if rooms[id]?.phase != .stopping { rooms[id, default: Room()].phase = .responding }
+            chunks[id, default: ""] += text
+            if flushers[id] == nil {
+                flushers[id] = Task {
+                    do { try await Task.sleep(for: .milliseconds(48)) } catch { return }
+                    flush(id: id)
+                }
+            }
+        case .final(let text):
+            rooms[id, default: Room()].activity = nil
+            replyID = replyAfterAnswers(id: id, replyID: replyID)
+            ensureReply(id: id, replyID: replyID)
+            flush(id: id)
+            if let index = messageIndex(replyID, in: id) {
+                rooms[id, default: Room()].messages[index].text = text
+            }
+            if rooms[id]?.phase != .stopping { rooms[id, default: Room()].phase = .responding }
+        case .inputRequested(let request):
+            guard !answeredInputs.contains(request.toolCallID) else { break }
+            flush(id: id)
+            rooms[id, default: Room()].activity = nil
+            rooms[id, default: Room()].awaitingInput = request
+        case .inputSettled(let toolCallID):
+            if rooms[id]?.awaitingInput?.toolCallID == toolCallID { rooms[id, default: Room()].awaitingInput = nil }
+        case .finished:
+            flush(id: id)
+        }
+    }
+
+    /// Fo's reply ended normally.
+    private func completeRun(_ id: String, replyID: String) {
+        rooms[id, default: Room()].activity = nil
+        let stopped = rooms[id]?.phase == .stopping
+        if !stopped { rooms[id, default: Room()].phase = .idle }
+        let replyText = messageIndex(replyID, in: id).flatMap { rooms[id]?.messages[$0].text } ?? ""
+        // New chats are named on the server after the first reply; cards arrive with the stored history.
+        Task {
+            await reconcile(id)
+            await refreshList()
+            if !stopped { onReplyFinished?(id, replyText) }
+            try? await Task.sleep(for: .seconds(5))
+            await refreshList()
+        }
+    }
+
+    /// Follows a run this Mac didn't start, or lost track of: Wajo's watch stream while the run is going, then
+    /// the stored history. Fo web does the same after a steer.
+    private func follow(_ id: String) async {
+        var replyID = UUID().uuidString
+        for _ in 0..<3 {
+            guard !Task.isCancelled else { return }
+            guard let page = try? await service.messages(in: id, before: nil) else {
+                try? await Task.sleep(for: .seconds(2))
+                continue
+            }
+            guard page.runActive else { await settle(id, with: page); return }
+            do {
+                for try await event in service.watch(in: id) {
+                    try Task.checkCancellation()
+                    apply(event, in: id, replyID: &replyID)
+                    if event == .finished || event == .steered { break }
+                }
+            } catch {
+                if Task.isCancelled { return }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        if let page = try? await service.messages(in: id, before: nil), !Task.isCancelled { await settle(id, with: page) }
+    }
+
+    /// Shows the stored history as the end of the reply in progress (the chat as it would look reopened).
+    private func settle(_ id: String, with page: MessagePage) async {
+        flush(id: id)
+        let before = rooms[id]?.messages.last(where: { $0.role == .assistant && !$0.text.isEmpty })?.text
+        rooms[id, default: Room()].messages = unique(page.messages, by: \.id)
+        rooms[id, default: Room()].older = page.older
+        rooms[id, default: Room()].awaitingInput = unanswered(page.awaitingInput)
+        rooms[id, default: Room()].activity = nil
+        if rooms[id]?.phase.isRunning == true { rooms[id, default: Room()].phase = .idle }
+        if let text = page.messages.last(where: { $0.role == .assistant && !$0.text.isEmpty })?.text, text != before {
+            onReplyFinished?(id, text)
+        }
+        await refreshList()
+    }
+
+    /// While a reply shows as in progress, checks with Wajo every 15 seconds. If Wajo has finished but this Mac
+    /// still shows Fo working (a lost stream, a reply that moved to another stream), the chat settles from
+    /// history instead of waiting forever.
+    private func ensureWatchdog(_ id: String) {
+        guard watchdogs[id] == nil else { return }
+        watchdogs[id] = Task {
+            defer { watchdogs[id] = nil }
+            var quiet = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard let phase = rooms[id]?.phase, phase.isRunning else { return }
+                guard phase != .sending, phase != .stopping,
+                      let page = try? await service.messages(in: id, before: nil) else { continue }
+                if page.runActive { quiet = 0; continue }
+                quiet += 1
+                // Twice in a row, so a reply that's just finishing on its own stream isn't cut short.
+                guard quiet >= 2, rooms[id]?.phase.isRunning == true else { continue }
+                pending[id]?.cancel()
+                pending[id] = nil
+                await settle(id, with: page)
+                return
+            }
         }
     }
 

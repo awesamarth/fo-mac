@@ -193,7 +193,7 @@ public final class AccountStore {
                             return MadeByFo(id: message.id, title: file.filename, detail: file.kindLabel + size, card: card, date: date)
                         case .page(let page):
                             return MadeByFo(id: message.id, title: page.title, detail: "Page", card: card, date: date)
-                        case .notice:
+                        case .notice, .event, .schedule:
                             return nil
                         }
                     }

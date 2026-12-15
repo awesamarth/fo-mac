@@ -30,6 +30,33 @@ struct ComposerView: View {
 
     private var phase: ChatStore.RunPhase { store.room.phase }
 
+    /// Sending ends dictation at once: the mic turns off and no late words land in the emptied text box.
+    private func send() {
+        if dictation?.active == true { dictation?.cancel() }
+        store.send()
+    }
+
+    /// Fo web's placeholder: an answer while Fo waits on one; in an email thread others are on, a private word to Fo.
+    private var placeholder: String {
+        if typedQuestion != nil { return "Type your answer..." }
+        if store.selectedID != nil, store.room.info?.sharedLabel != nil { return "Ask Fo privately about this thread..." }
+        return "Ask Fo anything..."
+    }
+
+    /// Fo web's line above the composer in a private chat about an email thread.
+    private func privateNote(_ label: String, parent: String?) -> some View {
+        (Text("Private sidebar of the \(label). Fo posts there only when you ask. ")
+         + (parent == nil ? Text("") : Text("Open the thread").underline()))
+            .font(.inter(12))
+            .foregroundStyle(FoColors.muted)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 4)
+            .contentShape(Rectangle())
+            .onTapGesture { if let parent { store.select(parent) } }
+            .accessibilityAddTraits(parent == nil ? [] : .isLink)
+    }
+
     /// Fo is waiting for a typed answer (not a code): Fo web asks above the composer and you reply in it.
     private var typedQuestion: InputRequest? {
         guard store.selectedID != nil, let request = store.room.awaitingInput, !request.isCode else { return nil }
@@ -63,6 +90,7 @@ struct ComposerView: View {
                     .padding(.leading, 20)
             }
             if let question = typedQuestion { questionBanner(question) }
+            if store.selectedID != nil, let info = store.room.info, let label = info.parentLabel { privateNote(label, parent: info.parentID) }
             VStack(alignment: .leading, spacing: 6) {
                 if !store.draft.files.isEmpty { attachments }
                 HStack(alignment: .bottom, spacing: 2) {
@@ -112,7 +140,7 @@ struct ComposerView: View {
     private var editor: some View {
         ZStack(alignment: .topLeading) {
             if store.draft.text.isEmpty {
-                Text(typedQuestion == nil ? "Ask Fo anything..." : "Type your answer...")
+                Text(placeholder)
                     .font(.inter(16))
                     .foregroundStyle(FoColors.muted)
                     .padding(.leading, 5)
@@ -134,7 +162,7 @@ struct ComposerView: View {
                 .onKeyPress(.return, phases: .down) { press in
                     if press.modifiers.contains(.shift) || press.modifiers.contains(.option)
                         || (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true { return .ignored }
-                    if store.canSend { store.send(); return .handled }
+                    if store.canSend { send(); return .handled }
                     return .ignored
                 }
         }
@@ -181,13 +209,13 @@ struct ComposerView: View {
             if running && store.canSend {
                 // Fo web: with text typed mid-reply, Stop steps back and Send adds the text to Fo's reply.
                 circleButton("stop.fill", label: "Stop response", filled: false) { Task { await store.stop() } }
-                circleButton("arrow.up", label: "Send message", filled: true) { store.send() }
+                circleButton("arrow.up", label: "Send message", filled: true) { send() }
             } else if running {
                 circleButton("stop.fill", label: "Stop response", filled: true) { Task { await store.stop() } }
                     .disabled(phase == .stopping)
             } else if store.draft.canSend {
                 // Keep Send in place while it's briefly unavailable, so the text box never changes width under your text.
-                circleButton("arrow.up", label: "Send message", filled: true) { store.send() }
+                circleButton("arrow.up", label: "Send message", filled: true) { send() }
                     .disabled(!store.canSend)
                     .opacity(store.canSend ? 1 : 0.4)
             } else if onVoice == nil && onDictate == nil {

@@ -87,6 +87,76 @@ enum NativeHistory {
         return text.replacing(/\s*\[Attachments uploaded in this turn\.[\s\S]*?\]\s*$/, with: "")
     }
 
+    /// Fo web's pill for a system event that started a run. Other system events stay hidden.
+    static let eventLabels = [
+        "scheduled_action": "Scheduled reminder fired", "heartbeat": "Heartbeat check-in",
+        "goal_review": "Scheduled goal review", "travel_booking_update": "Travel update",
+        "oauth-connected": "Account connected", "elevenlabs_postcall": "Phone call completed",
+        "delivery_failed": "Email delivery failed", "sidebar_directive": "Instruction from a private chat",
+        "sidebar_call_report": "Report from your agent's call", "peer_message": "Message from another Fo",
+    ]
+
+    /// An email that reached Fo's address, as Fo web shows it: the From/To/CC/Subject lines, then what the sender
+    /// newly wrote; the older quoted part is kept apart. Wajo's notes for Fo (reply subject, thread anchors) drop.
+    static func inboundEmail(_ raw: String) -> (text: String, quoted: String?)? {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var headers: [String] = []
+        var index = 0
+        while index < lines.count, !lines[index].trimmingCharacters(in: .whitespaces).isEmpty {
+            let line = lines[index]
+            if ["From:", "To:", "CC:", "Cc:", "Subject:"].contains(where: { line.hasPrefix($0) }) { headers.append(line) }
+            index += 1
+        }
+        var rest = Array(lines[min(index, lines.count)...])
+        func section(after marker: (String) -> Bool) -> [String]? {
+            guard let start = rest.firstIndex(where: marker) else { return nil }
+            return Array(rest[(start + 1)...])
+        }
+        let newly = section { $0.hasPrefix("What the sender newly wrote") }
+        let body = section { $0 == "Body:" }
+        var quoted: String?
+        if var newly {
+            if let end = newly.firstIndex(of: "Body:") { newly = Array(newly[..<end]) }
+            let fresh = tidy(newly)
+            if let body {
+                let whole = tidy(body)
+                if whole.hasPrefix(fresh) { quoted = String(whole.dropFirst(fresh.count)).trimmingCharacters(in: .whitespacesAndNewlines) }
+            }
+            rest = newly
+        } else if let body {
+            rest = body
+        }
+        let text = tidy(rest)
+        guard !headers.isEmpty || !text.isEmpty else { return nil }
+        return ([headers.joined(separator: "\n"), text].filter { !$0.isEmpty }.joined(separator: "\n\n"),
+                quoted?.isEmpty == false ? quoted : nil)
+    }
+
+    /// Blank-looking lines become blank, and long runs of them shrink to one gap.
+    private static func tidy(_ lines: [String]) -> String {
+        lines.map { $0.trimmingCharacters(in: .whitespaces).isEmpty ? "" : $0 }
+            .joined(separator: "\n")
+            .replacing(/\n{3,}/, with: "\n\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Fo web's card for a `schedule_action` result; nil when the result isn't one it shows.
+    static func scheduledWork(_ result: JSONValue?) -> ChatMessage.ScheduledWork? {
+        guard let result, let title = result["title"]?.nonEmpty?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let status = result["status"]?.string.flatMap(ChatMessage.ScheduledWork.Status.init(rawValue:)) else { return nil }
+        let runText = result["run_at"]?.nonEmpty
+        let runAt = runText.flatMap(parseDate)
+        let cron = result["cron_expression"]?.nonEmpty
+        if runText != nil, cron != nil { return nil }
+        if runText != nil, runAt == nil { return nil }
+        switch status {
+        case .scheduled: guard runAt != nil else { return nil }
+        case .recurring: guard cron != nil else { return nil }
+        case .alreadyScheduled: break
+        }
+        return .init(title: title, status: status, runAt: runAt, cron: cron, timeZone: result["timezone"]?.nonEmpty)
+    }
+
     /// Reply tools whose text is user-visible, and the argument that carries it.
     private static let replyTools = ["reply": "content", "reply_to_user": "message"]
 
@@ -104,6 +174,7 @@ enum NativeHistory {
         var waitLabels: [String: String] = [:]      // wait id → Fo's failed label
         var answered = Set<String>()
         var pendingWait: (request: InputRequest, time: Date, order: Int)?
+        var schedules: [Row] = []
         var order = 0
 
         for event in history.events ?? [] {
@@ -142,6 +213,11 @@ enum NativeHistory {
                     continue
                 }
                 guard response.isError != true else { continue }
+                if response.name == "schedule_action", let work = scheduledWork(response.response) {
+                    schedules.append(Row(time: lastTime, order: order, run: event.runId,
+                                         message: ChatMessage(id: "schedule-\(id)", role: .assistant, text: "", card: .schedule(work))))
+                    continue
+                }
                 if response.name == "place_call", let callID = response.response?["call_id"]?.nonEmpty, let name = recipients[id] {
                     callNames[callID] = name
                 }
@@ -149,8 +225,11 @@ enum NativeHistory {
                 if let text = replyCalls[id], let result = response.response,
                    result["delivered"]?.bool != false,
                    let surface = result["surface"]?.nonEmpty?.lowercased(), surface != "chat" {
+                    // Say where it went only when it went: Wajo may skip the send and say so in `detail`.
+                    let sent = result["delivered"]?.bool == true || result["message_id"]?.nonEmpty != nil
                     rows.append(Row(time: lastTime, order: order, run: event.runId,
-                                    message: ChatMessage(id: "reply-\(id)", role: .assistant, text: text, channel: surface)))
+                                    message: ChatMessage(id: "reply-\(id)", role: .assistant, text: text,
+                                                         channel: sent ? surface : nil)))
                 }
             }
             // Fo web's chip for a login saved through Wajo's secure form.
@@ -159,6 +238,24 @@ enum NativeHistory {
                 let text = site.map { "\($0) login saved" } ?? "Login saved"
                 rows.append(Row(time: lastTime, order: order, run: event.runId,
                                 message: ChatMessage(id: id, role: .assistant, text: "", card: .notice(.init(kind: .login, text: text)))))
+                continue
+            }
+            if author.hasPrefix("system:"), let id = event.id, !id.isEmpty {
+                let source = String(author.dropFirst("system:".count))
+                let message: ChatMessage?
+                switch source {
+                case "inbound_email", "inbound_alias_email":
+                    message = (event.text ?? "").isEmpty ? nil : inboundEmail(event.text ?? "").map {
+                        ChatMessage(id: id, role: .user, text: $0.text, channel: "email", quoted: $0.quoted)
+                    }
+                case "inbound_photon":
+                    // A text you sent Fo by iMessage shows as your message.
+                    let text = (event.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    message = text.isEmpty ? nil : ChatMessage(id: id, role: .user, text: text)
+                default:
+                    message = eventLabels[source].map { ChatMessage(id: id, role: .assistant, text: "", card: .event($0)) }
+                }
+                if let message { rows.append(Row(time: lastTime, order: order, run: event.runId, message: message)) }
                 continue
             }
             guard let id = event.id, !id.isEmpty, author == "user" || author == "assistant",
@@ -174,6 +271,14 @@ enum NativeHistory {
                             message: ChatMessage(id: id, role: author == "user" ? .user : .assistant, text: text, filenames: files)))
         }
         rows.sort { ($0.time, $0.order) < ($1.time, $1.order) }
+        // Fo web attaches a scheduled-work card under Fo's words from the same run.
+        for card in schedules {
+            if let run = card.run, let index = rows.lastIndex(where: { $0.run == run }) {
+                rows.insert(card, at: index + 1)
+            } else {
+                rows.insert(card, at: rows.firstIndex { ($0.time, $0.order) > (card.time, card.order) } ?? rows.endIndex)
+            }
+        }
 
         // Cards go after the last visible row of the run that produced them, otherwise by time.
         for artifact in artifacts?.artifacts ?? [] {
@@ -197,6 +302,19 @@ enum NativeHistory {
         let status = history.latestRunStatus?.lowercased() ?? ""
         let active = status.contains("running") || status.contains("queued") || status.contains("pending")
         return MessagePage(messages: rows.map(\.message), awaitingInput: awaiting, runActive: active)
+    }
+
+    /// The labels Fo web shows for an email thread and a private chat about one (`GET /v1/sessions/{id}`).
+    static func roomInfo(_ data: Data) -> RoomInfo? {
+        struct Detail: Decodable { let sharedRoomLabel: String?; let parentRoomLabel: String?; let parentSessionId: String? }
+        struct Wrapped: Decodable { let session: Detail? }
+        let decoder = JSONDecoder()
+        guard let detail = (try? decoder.decode(Wrapped.self, from: data))?.session ?? (try? decoder.decode(Detail.self, from: data))
+        else { return nil }
+        func clean(_ s: String?) -> String? { s.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } }
+        let info = RoomInfo(sharedLabel: clean(detail.sharedRoomLabel), parentLabel: clean(detail.parentRoomLabel),
+                            parentID: clean(detail.parentSessionId))
+        return info.sharedLabel == nil && info.parentLabel == nil ? nil : info
     }
 
     private static func card(for artifact: Artifacts.Artifact, id: String, names: [String: String]) -> ChatMessage.Card? {

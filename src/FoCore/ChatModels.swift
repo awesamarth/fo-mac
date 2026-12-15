@@ -7,13 +7,24 @@ public struct Conversation: Identifiable, Equatable, Sendable {
     public var archived: Bool
     /// The server hasn't named this chat yet; Fo web shows the placeholder title muted.
     public var untitled: Bool
+    /// Where the conversation happens, as Fo web names it: chat, email, voice, sms, imessage, whatsapp, …
+    public var channel: String
 
-    public init(id: String, title: String, pinned: Bool = false, archived: Bool = false, untitled: Bool = false) {
+    public init(id: String, title: String, pinned: Bool = false, archived: Bool = false, untitled: Bool = false,
+                channel: String = "chat") {
         self.id = id
         self.title = title
         self.pinned = pinned
         self.archived = archived
         self.untitled = untitled
+        self.channel = channel
+    }
+
+    /// Fo web's channel name for a session's `channel` (`SESSION_CHANNEL_EMAIL` → `email`, web/unspecified → `chat`).
+    public static func channelName(_ raw: String?) -> String {
+        let name = (raw ?? "").trimmingCharacters(in: .whitespaces).lowercased().replacing(/^session_channel_/, with: "")
+        if name.isEmpty || name == "web" || name == "unspecified" { return "chat" }
+        return name == "mail" ? "email" : name
     }
 }
 
@@ -26,8 +37,11 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public var delivery: Delivery
     /// Rich content Fo produced, such as a call recording or a generated file.
     public var card: Card?
-    /// Set when Fo's reply went out on another surface (for example SMS or email).
+    /// Set when Fo's reply went out on another surface (for example SMS or email). On your side, `email` marks
+    /// an email someone sent to Fo's address.
     public var channel: String?
+    /// An email's older, quoted part, hidden behind "Show quoted text" like Fo web.
+    public var quoted: String?
 
     public enum Delivery: Equatable, Sendable { case confirmed, sending, notSent, unconfirmed }
 
@@ -38,6 +52,22 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         case page(PageArtifact)
         /// A small status chip in the transcript, like Fo web's "x.com login saved" or "Code entered".
         case notice(Notice)
+        /// Fo web's centred pill for something that started a run, like "Scheduled reminder fired".
+        case event(String)
+        /// Fo web's scheduled-work card under Fo's reply: a date tile, the title and when it runs.
+        case schedule(ScheduledWork)
+    }
+
+    public struct ScheduledWork: Equatable, Sendable {
+        public enum Status: String, Equatable, Sendable { case scheduled, recurring, alreadyScheduled = "already_scheduled" }
+        public let title: String
+        public let status: Status
+        public let runAt: Date?
+        public let cron: String?
+        public let timeZone: String?
+        public init(title: String, status: Status, runAt: Date?, cron: String?, timeZone: String?) {
+            self.title = title; self.status = status; self.runAt = runAt; self.cron = cron; self.timeZone = timeZone
+        }
     }
 
     public struct Notice: Equatable, Sendable {
@@ -48,7 +78,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     }
 
     public init(id: String = UUID().uuidString, role: Role, text: String, filenames: [String] = [],
-                delivery: Delivery = .confirmed, card: Card? = nil, channel: String? = nil) {
+                delivery: Delivery = .confirmed, card: Card? = nil, channel: String? = nil, quoted: String? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -56,6 +86,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         self.delivery = delivery
         self.card = card
         self.channel = channel
+        self.quoted = quoted
     }
 }
 
@@ -157,8 +188,23 @@ public struct MessagePage: Equatable, Sendable {
     public var awaitingInput: InputRequest?
     /// Wajo says a run is still going in this chat (here, on another device, or one that took over after a steer).
     public var runActive: Bool
-    public init(messages: [ChatMessage], older: String? = nil, awaitingInput: InputRequest? = nil, runActive: Bool = false) {
+    /// What kind of room this is (an email thread, a private chat about one), when Wajo says.
+    public var room: RoomInfo?
+    public init(messages: [ChatMessage], older: String? = nil, awaitingInput: InputRequest? = nil, runActive: Bool = false,
+                room: RoomInfo? = nil) {
         self.messages = messages; self.older = older; self.awaitingInput = awaitingInput; self.runActive = runActive
+        self.room = room
+    }
+}
+
+/// Fo web's room labels. An email thread others are on has `sharedLabel` (you ask Fo privately there); a private
+/// chat about such a thread has `parentLabel` and the thread's id.
+public struct RoomInfo: Equatable, Sendable {
+    public var sharedLabel: String?
+    public var parentLabel: String?
+    public var parentID: String?
+    public init(sharedLabel: String? = nil, parentLabel: String? = nil, parentID: String? = nil) {
+        self.sharedLabel = sharedLabel; self.parentLabel = parentLabel; self.parentID = parentID
     }
 }
 

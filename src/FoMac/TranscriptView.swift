@@ -58,7 +58,6 @@ struct TranscriptView: View {
                         .frame(maxWidth: .infinity, alignment: room.messages.last?.role == .user ? .trailing : .leading)
                 }
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
             // Fo web: 752pt column with 16pt gutters; 88pt clears the floating header.
             .padding(.horizontal, 16)
             .padding(.top, 88)
@@ -67,6 +66,11 @@ struct TranscriptView: View {
             .frame(maxWidth: .infinity)
         }
         .defaultScrollAnchor(.bottom, for: .initialOffset)
+        // The column's width comes from the scroll area, never from the rows: rows size themselves from it, so
+        // measuring them would feed back into their own layout.
+        .onScrollGeometryChange(for: CGFloat.self) { min($0.containerSize.width, 752) - 32 } action: { _, width in
+            if abs(width - columnWidth) > 0.5 { columnWidth = max(width, 0) }
+        }
         .foScrollBar(position: $position) { dragging in
             interacting = dragging
             if !dragging { followsLatest = viewport.isNearLatest }
@@ -183,6 +187,7 @@ private struct MessageBubble: View {
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+                        if let quoted = message.quoted { QuotedText(text: quoted) }
                     }
                     .padding(.horizontal, 15)
                     .padding(.vertical, 13.3)
@@ -196,7 +201,7 @@ private struct MessageBubble: View {
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("You: " + message.text)
+            .accessibilityLabel((message.channel == "email" ? "Email: " : "You: ") + message.text)
         } else if let card = message.card {
             HStack(spacing: 0) {
                 switch card {
@@ -204,19 +209,20 @@ private struct MessageBubble: View {
                 case .file(let file): FileCardView(file: file, link: link)
                 case .page(let page): PageCardView(page: page, link: link)
                 case .notice(let notice): NoticeChip(notice: notice, sending: message.delivery == .sending)
+                case .event(let label): EventPill(label: label)
+                case .schedule(let work): ScheduledWorkCard(work: work)
                 }
                 Spacer(minLength: 0)
             }
         } else if !message.text.isEmpty {
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(Self.paragraphs(message.text).enumerated()), id: \.offset) { _, paragraph in
-                        Text(paragraph)
-                            .font(.inter(16))
-                            .foregroundLines(16)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    // One Text for the whole reply, so a drag can select across paragraphs.
+                    Text(Self.joined(Self.paragraphs(message.text)))
+                        .font(.inter(16))
+                        .foregroundLines(16)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 15)
                 .padding(.vertical, 17.3)
@@ -246,6 +252,19 @@ private struct MessageBubble: View {
         case "email": "email"
         default: surface.prefix(1).uppercased() + surface.dropFirst()
         }
+    }
+
+    /// Paragraphs in one string. The gap is a line in a tiny font: with the 24pt line spacing it comes to
+    /// about 8pt, the web's paragraph gap, and copying gives a plain blank line between paragraphs.
+    static func joined(_ paragraphs: [AttributedString]) -> AttributedString {
+        var gap = AttributedString("\n\n")
+        gap.font = .inter(3)
+        var result = AttributedString()
+        for (index, paragraph) in paragraphs.enumerated() {
+            if index > 0 { result += gap }
+            result += paragraph
+        }
+        return result
     }
 
     /// Blank lines start paragraphs (8pt apart, like the web). Bullets render as bullets.
@@ -303,6 +322,133 @@ private struct TypingBubble: View {
 
 private extension View {
     func foregroundLines(_ size: CGFloat) -> some View { foLines(size, lineHeight: 24) }
+}
+
+/// Fo web's pill for what started a run, centred between messages: "Scheduled reminder fired".
+private struct EventPill: View {
+    let label: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles").font(.system(size: 11))
+            Text(label).font(.inter(12, .medium))
+        }
+        .foregroundStyle(FoColors.muted)
+        .padding(.horizontal, 7)
+        .frame(height: 20)
+        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(FoColors.line, lineWidth: 1))
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+    }
+}
+
+/// Fo web's card for scheduled work: a calendar tile (or a clock for recurring work), the title, and when it runs.
+private struct ScheduledWorkCard: View {
+    let work: ChatMessage.ScheduledWork
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let runAt = work.status == .recurring ? nil : work.runAt {
+                DateTile(date: runAt)
+            } else {
+                Image(systemName: "clock").font(.system(size: 16)).foregroundStyle(FoColors.muted).frame(width: 44, height: 44)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(work.title).font(.inter(15, .medium)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                Text(Self.when(work)).font(.inter(14)).foregroundStyle(FoColors.muted)
+            }
+        }
+        .padding(14)
+        .background(FoColors.assistantBubble, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+
+    /// Fo web's wording: "Tomorrow at 9 AM", "Friday at 6:30 PM", "Dec 10 at 9 AM", "Recurring: …".
+    static func when(_ work: ChatMessage.ScheduledWork, now: Date = .now) -> String {
+        let cadence = work.cron.map { cron in "\(cron)\(work.timeZone.map { " (\($0))" } ?? "")" }
+        switch work.status {
+        case .scheduled:
+            return work.runAt.map { at($0, now: now) } ?? ""
+        case .recurring:
+            return "Recurring: \(cadence ?? "")"
+        case .alreadyScheduled:
+            if let runAt = work.runAt { return "Already scheduled · \(at(runAt, now: now))" }
+            return cadence.map { "Already scheduled: \($0)" } ?? "Already scheduled; cadence not returned"
+        }
+    }
+
+    /// Fo web formats these in en-US ("Dec 10 at 9 AM") whatever the system language.
+    static let us = Locale(identifier: "en_US")
+
+    private static func at(_ date: Date, now: Date) -> String {
+        let calendar = Calendar.current
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: date)).day ?? 0
+        let day: String
+        if days == 0, date >= now { day = "Today" }
+        else if days == 1 { day = "Tomorrow" }
+        else if (2...6).contains(days) { day = date.formatted(.dateTime.weekday(.wide).locale(us)) }
+        else if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+            day = date.formatted(.dateTime.month(.abbreviated).day().locale(us))
+        } else {
+            day = date.formatted(.dateTime.month(.abbreviated).day().year().locale(us))
+        }
+        let minute = calendar.component(.minute, from: date)
+        let time = minute == 0 ? date.formatted(.dateTime.hour(.defaultDigits(amPM: .abbreviated)).locale(us))
+                               : date.formatted(.dateTime.hour(.defaultDigits(amPM: .abbreviated)).minute(.twoDigits).locale(us))
+        return "\(day) at \(time)"
+    }
+}
+
+/// Fo web's calendar tile: the short weekday over a warm glow, and the day of the month.
+private struct DateTile: View {
+    let date: Date
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(FoColors.field)
+            LinearGradient(colors: [Color(red: 0.94, green: 0.33, blue: 0.27), Color(red: 0.98, green: 0.6, blue: 0.3)],
+                           startPoint: .leading, endPoint: .trailing)
+                .frame(height: 24).offset(y: -8).blur(radius: 4).opacity(0.6)
+            VStack(spacing: 0) {
+                Text(date.formatted(.dateTime.weekday(.abbreviated).locale(ScheduledWorkCard.us)))
+                    .font(.inter(10, .semibold)).foregroundStyle(Color(red: 0.96, green: 0.42, blue: 0.36))
+                Text(date.formatted(.dateTime.day())).font(.inter(16, .bold)).foregroundStyle(FoColors.text)
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .frame(width: 44, height: 44)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(FoColors.line.opacity(0.6), lineWidth: 0.5))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().locale(ScheduledWorkCard.us)))
+    }
+}
+
+/// An email's older, quoted part behind Fo web's "Show quoted text".
+private struct QuotedText: View {
+    let text: String
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(open ? "Hide quoted text" : "Show quoted text") {
+                withAnimation(.easeOut(duration: 0.2)) { open.toggle() }
+            }
+            .buttonStyle(.plain)
+            .font(.inter(12))
+            .opacity(0.7)
+            if open {
+                Text(text)
+                    .font(.inter(14))
+                    .opacity(0.8)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
+            }
+        }
+    }
 }
 
 /// Fo web's status chip: "x.com login saved", "Code entered".

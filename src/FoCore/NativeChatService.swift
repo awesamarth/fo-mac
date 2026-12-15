@@ -99,11 +99,15 @@ public struct NativeChatService: ChatService {
         async let events = json(sessionPath(id, suffix: "/events"))
         // Cards are optional: a failed artifact list still shows the conversation.
         async let artifacts = try? json(sessionPath(id, suffix: "/artifacts"))
+        // Room labels (email thread, private chat about one) are optional too.
+        async let detail = try? json(sessionPath(id, suffix: ""))
         let bytes = try await events
         let extras = await artifacts
         tap?("history", bytes)
         if let extras { tap?("artifacts", extras) }
-        return try Self.decodeHistory(bytes, artifacts: extras)
+        var page = try Self.decodeHistory(bytes, artifacts: extras)
+        page.room = await detail.flatMap(NativeHistory.roomInfo)
+        return page
     }
 
     private struct AgentInput: Encodable { let agentId: String }

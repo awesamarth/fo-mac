@@ -46,6 +46,8 @@ public struct NativeRecentClient: Sendable {
             var sessionId: String?
             var parentSessionId: String?
             var sessionName: String?
+            var channel: String?
+            var latestRunStatus: String?
             var system: Bool?
             var pinned: Bool?
         }
@@ -53,13 +55,17 @@ public struct NativeRecentClient: Sendable {
         var ids = Set<String>()
         let rows = (result.pinnedSessions ?? []).map { ($0, true) } + result.sessions.map { ($0, false) }
         let chats = rows.compactMap { row, pinned -> Conversation? in
+            let channel = Conversation.channelName(row.channel)
+            // Fo web hides chats spawned from another one only when they're calls or never ran (a call's own
+            // session); private chats about an email thread show.
+            let spawned = row.parentSessionId?.isEmpty == false
             guard let id = row.sessionId, !id.isEmpty, row.system != true,
-                  row.parentSessionId?.isEmpty != false,
+                  !spawned || (channel != "voice" && row.latestRunStatus?.isEmpty == false),
                   ids.insert(id).inserted else { return nil }
             let title = row.sessionName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return Conversation(id: id, title: title.isEmpty ? "Untitled chat" : title,
                                 pinned: !archived && (pinned || row.pinned == true), archived: archived,
-                                untitled: title.isEmpty)
+                                untitled: title.isEmpty, channel: channel)
         }
         return ConversationPage(chats: chats, next: result.nextPageToken.flatMap { $0.isEmpty ? nil : $0 })
     }

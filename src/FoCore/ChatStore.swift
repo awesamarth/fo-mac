@@ -25,6 +25,8 @@ public final class ChatStore {
         public var activity: String?
         /// Fo is waiting for a code or a short answer from you (Fo web's awaiting-input card).
         public var awaitingInput: InputRequest?
+        /// Email-thread and private-chat labels, when this room is one.
+        public var info: RoomInfo?
         public var sendRevision = 0
         public var prependRevision = 0
 
@@ -122,6 +124,8 @@ public final class ChatStore {
     /// Bumped when the composer should take keyboard focus (New chat, opening a chat).
     public private(set) var composerFocusRequest = 0
     public func newChat() { selectedID = nil; workspaceError = nil; composerFocusRequest += 1 }
+    /// Puts the cursor in the message box (the / shortcut).
+    public func focusComposer() { composerFocusRequest += 1 }
 
     /// Starts a new chat with `text`, as Fo web does for suggestion cards and "Try it".
     public func startChat(_ text: String, suggestionID: String? = nil) {
@@ -147,6 +151,7 @@ public final class ChatStore {
             guard rooms[id]?.phase.isRunning != true else { return }
             rooms[id, default: Room()].messages = unique(page.messages, by: \.id)
             rooms[id, default: Room()].older = page.older
+            if let info = page.room { rooms[id, default: Room()].info = info }
             rooms[id, default: Room()].awaitingInput = unanswered(page.awaitingInput)
             rooms[id, default: Room()].loaded = true
             rooms[id, default: Room()].phase = .idle
@@ -300,6 +305,7 @@ public final class ChatStore {
             if replies > before || next != nil {
                 rooms[id, default: Room()].messages = unique(page.messages, by: \.id)
                 rooms[id, default: Room()].older = page.older
+                if let info = page.room { rooms[id, default: Room()].info = info }
                 rooms[id, default: Room()].awaitingInput = next
                 rooms[id, default: Room()].phase = .idle
                 if replies > before, let text = page.messages.last(where: { $0.role == .assistant && !$0.text.isEmpty })?.text {
@@ -373,6 +379,7 @@ public final class ChatStore {
         guard page.messages.filter({ $0.card == nil }).count >= current.filter({ $0.card == nil }).count else { return }
         if page.messages != current { rooms[id, default: Room()].messages = page.messages }
         rooms[id, default: Room()].older = page.older
+        if let info = page.room { rooms[id, default: Room()].info = info }
         rooms[id, default: Room()].awaitingInput = unanswered(page.awaitingInput)
     }
 
@@ -570,6 +577,7 @@ public final class ChatStore {
         let before = rooms[id]?.messages.last(where: { $0.role == .assistant && !$0.text.isEmpty })?.text
         rooms[id, default: Room()].messages = unique(page.messages, by: \.id)
         rooms[id, default: Room()].older = page.older
+        if let info = page.room { rooms[id, default: Room()].info = info }
         rooms[id, default: Room()].awaitingInput = unanswered(page.awaitingInput)
         rooms[id, default: Room()].activity = nil
         if rooms[id]?.phase.isRunning == true { rooms[id, default: Room()].phase = .idle }

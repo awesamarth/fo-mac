@@ -66,6 +66,11 @@ struct WorkspaceView: View {
         .onAppear {
             HoldToTalk.shared.install()
             TextKeys.install()
+            TextKeys.focusComposer = {
+                guard page == .chat else { return false }
+                store.focusComposer()
+                return true
+            }
             HoldToTalk.shared.begin = {
                 guard page == .chat, !voice.active, account != nil, !dictation.active else { return false }
                 dictation.start(store: store, account: account)
@@ -554,6 +559,39 @@ private struct SidebarButtonStyle: ButtonStyle {
     }
 }
 
+/// Fo web's chat icon by channel: a chat bubble, an envelope for email, a phone for calls; texts get the
+/// Messages mark.
+struct ChannelIcon: View {
+    let channel: String
+
+    var body: some View {
+        switch channel {
+        case "sms", "imessage", "whatsapp":
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(LinearGradient(colors: [Color(red: 0.4, green: 0.86, blue: 0.4), Color(red: 0.16, green: 0.72, blue: 0.27)],
+                                     startPoint: .top, endPoint: .bottom))
+                .overlay(Image(systemName: "bubble.fill").font(.system(size: 8.5)).foregroundStyle(.white))
+                .frame(width: 15, height: 15)
+        default:
+            Image(systemName: Self.symbol(channel))
+        }
+    }
+
+    static func symbol(_ channel: String) -> String {
+        switch channel {
+        case "chat": "bubble.left"
+        case "email": "envelope"
+        case "voice": "phone"
+        case "cron": "clock"
+        case "hook": "link"
+        case "slack": "number"
+        case "telegram": "paperplane"
+        case "x": "at"
+        default: "globe"
+        }
+    }
+}
+
 private struct ChatRow<Actions: View>: View {
     let chat: Conversation
     let selected: Bool
@@ -566,9 +604,13 @@ private struct ChatRow<Actions: View>: View {
     var body: some View {
         Button(action: select) {
             HStack(spacing: 8) {
-                Image(systemName: chat.archived ? "archivebox" : chat.pinned ? "pin" : "bubble.left")
-                    .font(.system(size: 13))
-                    .frame(width: 16, height: 16)
+                Group {
+                    if chat.archived { Image(systemName: "archivebox") }
+                    else if chat.pinned { Image(systemName: "pin") }
+                    else { ChannelIcon(channel: chat.channel) }
+                }
+                .font(.system(size: 13))
+                .frame(width: 16, height: 16)
                 Text(chat.title)
                     .lineLimit(1)
                     .foregroundStyle(chat.untitled ? FoColors.muted : FoColors.text)
@@ -637,9 +679,12 @@ private struct HistorySheet: View {
                     ForEach(results) { chat in
                         Button { open(chat) } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: chat.archived ? "archivebox" : "bubble.left")
-                                    .foregroundStyle(FoColors.muted)
-                                    .frame(width: 16)
+                                Group {
+                                    if chat.archived { Image(systemName: "archivebox") }
+                                    else { ChannelIcon(channel: chat.channel) }
+                                }
+                                .foregroundStyle(FoColors.muted)
+                                .frame(width: 16)
                                 Text(chat.title).lineLimit(1)
                                 Spacer()
                             }

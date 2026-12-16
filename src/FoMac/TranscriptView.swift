@@ -217,12 +217,18 @@ private struct MessageBubble: View {
         } else if !message.text.isEmpty {
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 8) {
-                    // One Text for the whole reply, so a drag can select across paragraphs.
-                    Text(Self.joined(Self.paragraphs(message.text)))
-                        .font(.inter(16))
-                        .foregroundLines(16)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(Array(ReplyBlock.parse(message.text).enumerated()), id: \.offset) { _, block in
+                        switch block {
+                        case .prose(let text):
+                            Text(Self.joined(Self.paragraphs(text)))
+                                .font(.inter(16))
+                                .foregroundLines(16)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        case .table(let table):
+                            ReplyTable(minimumWidth: max(0, reserve * 4 - 30), rows: table.rows, alignments: table.alignments)
+                        }
+                    }
                 }
                 .padding(.horizontal, 15)
                 .padding(.vertical, 17.3)

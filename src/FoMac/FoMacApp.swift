@@ -215,6 +215,8 @@ enum FoColors {
     static let rowHover = adaptive(light: gray(10, 0.035), dark: gray(255, 0.025))
     /// oklch(0.371) / oklch(0.922).
     static let line = adaptive(light: gray(229), dark: gray(64))
+    /// Every other table row: oklab(0.308 / 0.4) dark.
+    static let tableStripe = adaptive(light: gray(10, 0.03), dark: gray(47, 0.4))
     static let text = adaptive(light: gray(10), dark: gray(250))
     static let muted = adaptive(light: gray(10, 0.6), dark: gray(250, 0.7))
     static let warning = Color(red: 0.93, green: 0.45, blue: 0.33)
